@@ -83,7 +83,7 @@ const MAX_CREDENTIAL_ID: usize = 1023;
 struct PendingRegistration {
     state: PasskeyRegistration,
     handle: Uuid,
-    user_id: String,
+    user_key: String,
 }
 
 /// `GET /passkeys/passkeys.js`: the browser script with `Passkeys.login()` and
@@ -235,7 +235,7 @@ pub async fn register_options<U: PasskeyUser>(
     let pending = PendingRegistration {
         state,
         handle,
-        user_id: id_text(&user.auth_id())?,
+        user_key: Passkey::user_key_of(&user.auth_id())?,
     };
     ceremony::start(&session, "register", &challenge_of(&challenge)?, &pending).await?;
 
@@ -271,8 +271,8 @@ pub async fn register<U: PasskeyUser>(
         return Err(failed());
     };
     // The challenge was made for the user who asked for it, not whoever holds the session now.
-    let user_id = id_text(&user.auth_id())?;
-    if pending.user_id != user_id {
+    let user_key = Passkey::user_key_of(&user.auth_id())?;
+    if pending.user_key != user_key {
         return Err(failed());
     }
     // A passkey the device didn't store can't log in without a username, so it's no use here.
@@ -301,8 +301,9 @@ pub async fn register<U: PasskeyUser>(
         .map(|name| name.trim().chars().take(100).collect::<String>())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "Passkey".into());
+    let user_id = id_text(&user.auth_id())?;
     let passkey = create!(Passkey {
-        user_key: Passkey::user_key_of(&user.auth_id())?,
+        user_key,
         user_id: user_id.clone(),
         user_handle: pending.handle.to_string(),
         credential_hash: hash,
