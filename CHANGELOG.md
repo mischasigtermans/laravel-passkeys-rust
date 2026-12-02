@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.1.0] - 2026-12-02
 
 - Passkey login without a password or a username.
 - `PasskeysServiceProvider` with the `passkeys` table, routes and `PASSKEYS_*` config.
