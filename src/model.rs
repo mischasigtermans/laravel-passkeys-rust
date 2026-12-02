@@ -34,14 +34,27 @@ pub struct Passkey {
 }
 
 impl Passkey {
-    /// The `user_key` of the user with this ID, such as `42` or a ULID.
+    /// The `user_key` of the user with this ID, such as `42` or a ULID. It hashes the ID's JSON,
+    /// so the number `42` and the string `"42"` are different owners.
     ///
     /// # Errors
     ///
     /// Fails when the ID doesn't serialize.
     pub fn user_key_of<Id: Serialize>(user_id: &Id) -> laravel::Result<String> {
-        Ok(sha256_hex(id_text(user_id)?.as_bytes()))
+        Ok(sha256_hex(serde_json::to_string(user_id)?.as_bytes()))
     }
+}
+
+/// The owner's ID: the reading of `user_id` whose key is the stored `user_key`, so an ID type
+/// that holds both numbers and strings gets back the one it stored.
+pub(crate) fn owner_id<Id: Serialize + serde::de::DeserializeOwned>(passkey: &Passkey) -> Option<Id> {
+    let as_string = serde_json::from_value(serde_json::Value::String(passkey.user_id.clone())).ok();
+    let as_json = serde_json::from_str(&passkey.user_id).ok();
+
+    [as_string, as_json]
+        .into_iter()
+        .flatten()
+        .find(|id| Passkey::user_key_of(id).is_ok_and(|key| key == passkey.user_key))
 }
 
 /// The lowercase hex SHA-256 of `bytes`, as `credential_hash` and `user_key` hold it.
@@ -63,10 +76,40 @@ pub(crate) fn id_text<Id: Serialize>(id: &Id) -> laravel::Result<String> {
     })
 }
 
-/// Reads an ID back from its text: as a string first, so a string ID comes back exactly as it was
-/// stored, then as JSON, so `42` is a number.
-pub(crate) fn parse_id<Id: serde::de::DeserializeOwned>(text: &str) -> Option<Id> {
-    serde_json::from_value(serde_json::Value::String(text.to_string()))
-        .ok()
-        .or_else(|| serde_json::from_str(text).ok())
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    #[allow(clippy::default_trait_access, reason = "the #[model] connection type is hidden")]
+    fn passkey(user_id: &str, key_of: &Value) -> Passkey {
+        Passkey {
+            id: 1,
+            user_id: user_id.into(),
+            user_key: Passkey::user_key_of(key_of).unwrap(),
+            user_handle: String::new(),
+            credential_hash: String::new(),
+            name: String::new(),
+            credential: String::new(),
+            last_used_at: None,
+            created_at: laravel::time::Timestamp::UNIX_EPOCH,
+            updated_at: laravel::time::Timestamp::UNIX_EPOCH,
+            __connection: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_number_and_a_string_with_the_same_digits_are_different_owners() {
+        assert_ne!(
+            Passkey::user_key_of(&json!(42)).unwrap(),
+            Passkey::user_key_of(&json!("42")).unwrap()
+        );
+
+        assert_eq!(owner_id::<Value>(&passkey("42", &json!(42))), Some(json!(42)));
+        assert_eq!(owner_id::<Value>(&passkey("42", &json!("42"))), Some(json!("42")));
+        assert_eq!(owner_id::<i64>(&passkey("42", &json!(42))), Some(42));
+        assert_eq!(owner_id::<String>(&passkey("abc", &json!("abc"))), Some("abc".into()));
+        assert_eq!(owner_id::<i64>(&passkey("42", &json!(43))), None);
+    }
 }

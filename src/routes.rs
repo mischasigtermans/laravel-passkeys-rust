@@ -14,7 +14,7 @@ use webauthn_rs::prelude::{
     RegisterPublicKeyCredential, Url, Uuid,
 };
 
-use crate::model::{Passkey, id_text, parse_id, sha256_hex};
+use crate::model::{Passkey, id_text, owner_id, sha256_hex};
 use crate::{PasskeyRegistered, PasskeyUsed, PasskeyUser, ceremony};
 
 /// The one message every failed passkey login gets, so a failure says nothing about which
@@ -162,7 +162,7 @@ pub async fn login<U: PasskeyUser>(
     let Ok(result) = webauthn.finish_discoverable_authentication_v2(&answer, state, &credential) else {
         return Err(failed());
     };
-    let Some(user) = parse_id::<U::Id>(&passkey.user_id) else {
+    let Some(user) = owner_id::<U::Id>(&passkey) else {
         return Err(failed());
     };
     let Some(user) = U::find_for_passkey(user).await? else {

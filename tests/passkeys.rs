@@ -818,6 +818,8 @@ async fn ids_that_differ_by_a_trailing_space_are_different_owners(app: Applicati
         .json(json!({}))
         .acting_as(&other)
         .await;
+    options.assert_status(200);
+    assert!(options.json()["publicKey"]["user"]["id"].is_string());
     assert_ne!(
         options.json()["publicKey"]["user"]["id"],
         URL_SAFE_NO_PAD.encode(uuid_bytes(handle))

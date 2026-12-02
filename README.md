@@ -93,7 +93,7 @@ To offer passkeys in the email field's autofill as well, mark the field and star
 <script>Passkeys.autofill();</script>
 ```
 
-After a login, the user goes to the page they tried to visit before the login page, or to `PASSKEYS_REDIRECT`. Either one must be a page on this site, over HTTP or HTTPS. A relative one is read against the first origin, and the path, query and fragment are kept. Anything else sends the user to `/`, and so does a target with a tab, a newline or another control character. The script checks the target again before it leaves the page.
+After a login, the user goes to the page they tried to visit before the login page. When there's none, or it isn't a page on this site, they go to `PASSKEYS_REDIRECT`, and when that isn't one either, to `/`. A page on this site is HTTP or HTTPS on a configured origin, with no tab, newline or other control character. A relative one is read against the first origin, and the path, query and fragment are kept. The script checks the target again before it leaves the page.
 
 ### Listing and removing passkeys
 
