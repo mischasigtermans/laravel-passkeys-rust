@@ -8,6 +8,7 @@ use laravel::auth::{Authenticatable, RememberToken};
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
 use laravel::model::{create, model};
+use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel_passkeys::{Passkey, PasskeyUser, PasskeysConfig, PasskeysServiceProvider};
@@ -229,13 +230,25 @@ impl Authenticator {
     }
 }
 
-/// Registers `authenticator` for `user` and returns the user handle the server gave it.
-async fn register(app: &Application, user: &User, authenticator: &Authenticator, name: &str) -> Vec<u8> {
-    let options = app
-        .post("/passkeys/register/options")
+async fn register_options(app: &Application, user: &User) -> TestResponse {
+    app.post("/passkeys/register/options")
         .json(json!({}))
         .acting_as(user)
-        .await;
+        .await
+}
+
+/// Asks for a login challenge and answers it with `authenticator`.
+async fn log_in(app: &Application, authenticator: &Authenticator, handle: &[u8], counter: u32) -> TestResponse {
+    let options = app.post("/passkeys/login/options").json(json!({})).await;
+    app.post("/passkeys/login")
+        .json(json!({ "credential": authenticator.login(&options.json(), handle, counter, ORIGIN) }))
+        .with_cookies_from(&options)
+        .await
+}
+
+/// Registers `authenticator` for `user` and returns the user handle the server gave it.
+async fn register(app: &Application, user: &User, authenticator: &Authenticator, name: &str) -> Vec<u8> {
+    let options = register_options(app, user).await;
     options.assert_status(200);
     let challenge = options.json();
     let response = app
@@ -259,11 +272,7 @@ async fn a_passkey_logs_in_without_a_username(app: Application) {
     let phone = Authenticator::new(7);
 
     // The passkey is made discoverable, so the device remembers whose it is.
-    let options = app
-        .post("/passkeys/register/options")
-        .json(json!({}))
-        .acting_as(&taylor)
-        .await;
+    let options = register_options(&app, &taylor).await;
     let selection = &options.json()["publicKey"]["authenticatorSelection"];
     assert_eq!(selection["residentKey"], "required");
     assert_eq!(selection["userVerification"], "required");
@@ -366,11 +375,7 @@ async fn users_list_and_remove_only_their_own_passkeys(app: Application) {
     assert_eq!(app.get("/passkeys").acting_as(&abigail).await.json(), json!([]));
 
     // The same device can't be added twice.
-    let options = app
-        .post("/passkeys/register/options")
-        .json(json!({}))
-        .acting_as(&taylor)
-        .await;
+    let options = register_options(&app, &taylor).await;
     assert_eq!(
         options.json()["publicKey"]["excludeCredentials"]
             .as_array()
@@ -386,11 +391,7 @@ async fn users_list_and_remove_only_their_own_passkeys(app: Application) {
         .assert_status(422);
 
     // Nor added to another account.
-    let options = app
-        .post("/passkeys/register/options")
-        .json(json!({}))
-        .acting_as(&abigail)
-        .await;
+    let options = register_options(&app, &abigail).await;
     app.post("/passkeys")
         .json(json!({ "credential": phone.register(&options.json()) }))
         .acting_as(&abigail)
@@ -409,12 +410,7 @@ async fn users_list_and_remove_only_their_own_passkeys(app: Application) {
         .assert_status(204);
 
     // A removed passkey logs nobody in.
-    let options = app.post("/passkeys/login/options").json(json!({})).await;
-    app.post("/passkeys/login")
-        .json(json!({ "credential": phone.login(&options.json(), &first, 1, ORIGIN) }))
-        .with_cookies_from(&options)
-        .await
-        .assert_status(422);
+    log_in(&app, &phone, &first, 1).await.assert_status(422);
 }
 
 #[laravel::test(app = create_app)]
@@ -498,11 +494,7 @@ async fn a_registration_challenge_belongs_to_the_user_who_asked(app: Application
     let abigail = user("abigail@example.com").await;
     let phone = Authenticator::new(7);
 
-    let options = app
-        .post("/passkeys/register/options")
-        .json(json!({}))
-        .acting_as(&taylor)
-        .await;
+    let options = register_options(&app, &taylor).await;
     app.post("/passkeys")
         .json(json!({ "credential": phone.register(&options.json()) }))
         .acting_as(&abigail)
@@ -515,11 +507,7 @@ async fn a_registration_challenge_belongs_to_the_user_who_asked(app: Application
 #[laravel::test(app = create_app)]
 async fn a_passkey_the_device_didnt_store_is_refused(app: Application) {
     let taylor = user("taylor@example.com").await;
-    let options = app
-        .post("/passkeys/register/options")
-        .json(json!({}))
-        .acting_as(&taylor)
-        .await;
+    let options = register_options(&app, &taylor).await;
     let mut credential = Authenticator::new(7).register(&options.json());
     credential["clientExtensionResults"] = json!({ "credProps": { "rk": false } });
 
@@ -588,13 +576,7 @@ async fn a_passkey_removed_during_its_login_logs_nobody_in(app: Application) {
     let phone = Authenticator::new(7);
     let handle = register(&app, &removed, &phone, "iPhone").await;
 
-    let options = app.post("/passkeys/login/options").json(json!({})).await;
-    app.post("/passkeys/login")
-        .json(json!({ "credential": phone.login(&options.json(), &handle, 1, ORIGIN) }))
-        .with_cookies_from(&options)
-        .await
-        .assert_status(422)
-        .assert_guest();
+    log_in(&app, &phone, &handle, 1).await.assert_status(422).assert_guest();
 }
 
 #[laravel::test(app = create_app)]
@@ -604,13 +586,7 @@ async fn a_passkey_used_in_another_sites_frame_cant_log_in(app: Application) {
     let handle = register(&app, &taylor, &phone, "iPhone").await;
     phone.cross_origin = true;
 
-    let options = app.post("/passkeys/login/options").json(json!({})).await;
-    app.post("/passkeys/login")
-        .json(json!({ "credential": phone.login(&options.json(), &handle, 1, ORIGIN) }))
-        .with_cookies_from(&options)
-        .await
-        .assert_status(422)
-        .assert_guest();
+    log_in(&app, &phone, &handle, 1).await.assert_status(422).assert_guest();
 }
 
 #[laravel::test(app = create_app)]
@@ -624,10 +600,7 @@ async fn a_passkey_with_the_longest_id_webauthn_allows_logs_in(app: Application)
         .fold(String::new(), |hex, byte| hex + &format!("{byte:02x}"));
     assert_eq!(stored.credential_hash, hex);
 
-    let options = app.post("/passkeys/login/options").json(json!({})).await;
-    app.post("/passkeys/login")
-        .json(json!({ "credential": key.login(&options.json(), &handle, 1, ORIGIN) }))
-        .with_cookies_from(&options)
+    log_in(&app, &key, &handle, 1)
         .await
         .assert_status(200)
         .assert_authenticated_as(&taylor);
@@ -636,11 +609,7 @@ async fn a_passkey_with_the_longest_id_webauthn_allows_logs_in(app: Application)
 #[laravel::test(app = create_app)]
 async fn a_passkey_id_longer_than_webauthn_allows_is_refused(app: Application) {
     let taylor = user("taylor@example.com").await;
-    let options = app
-        .post("/passkeys/register/options")
-        .json(json!({}))
-        .acting_as(&taylor)
-        .await;
+    let options = register_options(&app, &taylor).await;
 
     app.post("/passkeys")
         .json(json!({ "credential": Authenticator::with_id_length(7, 1024).register(&options.json()) }))
@@ -698,12 +667,7 @@ async fn a_redirect_to_another_site_falls_back_to_the_home_page() {
         .await;
     let handle = register(&app, &taylor, &phone, "iPhone").await;
 
-    let options = app.post("/passkeys/login/options").json(json!({})).await;
-    let login = app
-        .post("/passkeys/login")
-        .json(json!({ "credential": phone.login(&options.json(), &handle, 1, ORIGIN) }))
-        .with_cookies_from(&options)
-        .await;
+    let login = log_in(&app, &phone, &handle, 1).await;
     login.assert_status(200);
     assert_eq!(login.json()["redirect"], "/");
 }

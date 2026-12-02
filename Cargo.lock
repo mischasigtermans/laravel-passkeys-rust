@@ -2068,7 +2068,6 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "ciborium",
- "getrandom 0.4.3",
  "laravel-rust",
  "p256",
  "serde",

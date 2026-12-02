@@ -1,6 +1,3 @@
-//! The handlers the provider registers. They're public so apps can link to them with `route!`
-//! and mount them under routes of their own.
-
 use laravel::auth::{Auth, Authenticated};
 use laravel::http::{IntoResponse, Json, NoContent};
 use laravel::model::create;
@@ -11,15 +8,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use webauthn_rs::prelude::{
     DiscoverableAuthentication, Passkey as Credential, PasskeyRegistration, PublicKeyCredential,
-    RegisterPublicKeyCredential, Url, Uuid,
+    RegisterPublicKeyCredential, Uuid,
 };
 
-use crate::model::{Passkey, id_text, owner_id, sha256_hex};
+use crate::model::{Passkey, owner_id, sha256_hex};
 use crate::{PasskeyRegistered, PasskeyUsed, PasskeyUser, ceremony};
-
-/// The one message every failed passkey login gets, so a failure says nothing about which
-/// passkeys or users exist.
-const LOGIN_FAILED: &str = "This passkey can't log you in.";
 
 /// A passkey as the user's list shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -76,9 +69,6 @@ pub struct Registration {
     pub name: Option<String>,
 }
 
-/// The longest passkey ID WebAuthn allows, in bytes.
-const MAX_CREDENTIAL_ID: usize = 1023;
-
 #[derive(Serialize, Deserialize)]
 struct PendingRegistration {
     state: PasskeyRegistration,
@@ -86,8 +76,7 @@ struct PendingRegistration {
     user_key: String,
 }
 
-/// `GET /passkeys/passkeys.js`: the browser script with `Passkeys.login()` and
-/// `Passkeys.register()`.
+/// `GET /passkeys/passkeys.js`: the browser script.
 pub async fn script() -> impl IntoResponse {
     (
         [
@@ -102,14 +91,13 @@ pub async fn script() -> impl IntoResponse {
 ///
 /// # Errors
 ///
-/// Fails when the config is invalid or the cache can't store the challenge.
+/// Fails when the cache can't store the challenge.
 pub async fn login_options(session: Session, Json(options): Json<LoginOptions>) -> laravel::Result<Json<Value>> {
     let (challenge, state) = crate::webauthn()?.start_discoverable_authentication()?;
-    let mut challenge = serde_json::to_value(challenge)?;
-    ceremony::start(&session, "login", &challenge_of(&challenge)?, &state).await?;
+    ceremony::start(&session, "login", &challenge.public_key.challenge, &state).await?;
 
+    let mut challenge = serde_json::to_value(challenge)?;
     if !options.autofill {
-        // A button opens the passkey prompt; only autofill waits in the username field.
         challenge.as_object_mut().map(|challenge| challenge.remove("mediation"));
     }
 
@@ -120,64 +108,51 @@ pub async fn login_options(session: Session, Json(options): Json<LoginOptions>) 
 ///
 /// # Errors
 ///
-/// Fails with a 422 when the passkey can't log anyone in, whatever the reason.
+/// Fails with the same 422 whatever the reason, so a failure says nothing about who exists.
 pub async fn login<U: PasskeyUser>(
     auth: Auth<U>,
     session: Session,
     Json(input): Json<Login>,
 ) -> laravel::Result<Json<Value>> {
-    let failed = || laravel::abort_with(422, LOGIN_FAILED);
-    let Ok(answer) = serde_json::from_value::<PublicKeyCredential>(input.credential) else {
-        return Err(failed());
-    };
-    let Some(state) =
-        ceremony::finish::<DiscoverableAuthentication>(&session, "login", &answer.response.client_data_json).await?
-    else {
-        return Err(failed());
-    };
-    // A page on another site that embeds this one in a frame can't log in with it.
-    if cross_origin(&answer.response.client_data_json) {
+    let failed = || laravel::abort_with(422, "This passkey can't log you in.");
+    let answer: PublicKeyCredential = serde_json::from_value(input.credential).map_err(|_| failed())?;
+    let client_data = &answer.response.client_data_json;
+    let state: DiscoverableAuthentication = ceremony::finish(&session, "login", client_data)
+        .await?
+        .ok_or_else(failed)?;
+    // Refuse a login from another site's page that embeds this one in a frame.
+    let data: Value = serde_json::from_slice(client_data).unwrap_or_default();
+    if data["crossOrigin"] == true {
         return Err(failed());
     }
+
     let webauthn = crate::webauthn()?;
-    let Ok((handle, credential_id)) = webauthn.identify_discoverable_authentication(&answer) else {
-        return Err(failed());
-    };
-    let Some(passkey) = Passkey::query()
+    let (handle, credential_id) = webauthn
+        .identify_discoverable_authentication(&answer)
+        .map_err(|_| failed())?;
+    let passkey = Passkey::query()
         .filter(Passkey::credential_hash.eq(sha256_hex(credential_id)))
         .first()
         .await?
-    else {
-        return Err(failed());
-    };
-    // The handle the authenticator holds must be the one this passkey was made for.
-    if passkey.user_handle != handle.to_string() {
-        return Err(failed());
-    }
-    let Ok(mut credential) = serde_json::from_str::<Credential>(&passkey.credential) else {
-        return Err(failed());
-    };
-    // Checks the challenge, the origin, the signature, user verification and the sign counter,
-    // which refuses a passkey that looks cloned.
-    let Ok(result) = webauthn.finish_discoverable_authentication_v2(&answer, state, &credential) else {
-        return Err(failed());
-    };
-    let Some(user) = owner_id::<U::Id>(&passkey) else {
-        return Err(failed());
-    };
-    let Some(user) = U::find_for_passkey(user).await? else {
-        return Err(failed());
-    };
+        .filter(|passkey| passkey.user_handle == handle.to_string())
+        .ok_or_else(failed)?;
+    let mut credential: Credential = serde_json::from_str(&passkey.credential).map_err(|_| failed())?;
+    // Checks the challenge, origin, signature, user verification and sign counter.
+    let result = webauthn
+        .finish_discoverable_authentication_v2(&answer, state, &credential)
+        .map_err(|_| failed())?;
+    let id = owner_id::<U::Id>(&passkey).ok_or_else(failed)?;
+    let user = U::find_for_passkey(id).await?.ok_or_else(failed)?;
 
-    let mut stored = passkey.credential.clone();
-    if credential.update_credential(&result) == Some(true) {
-        stored = serde_json::to_string(&credential)?;
-    }
-    // Only the row as it was read: a passkey removed since, or one another login moved on since,
-    // logs nobody in. MySQL counts matched rows here, not changed ones.
+    let stored = if credential.update_credential(&result) == Some(true) {
+        serde_json::to_string(&credential)?
+    } else {
+        passkey.credential.clone()
+    };
+    // Only the row as it was read, so a passkey removed or used since logs nobody in.
     let updated = Passkey::query()
         .filter(Passkey::id.eq(passkey.id))
-        .filter(Passkey::credential.eq(passkey.credential.clone()))
+        .filter(Passkey::credential.eq(passkey.credential))
         .update()
         .credential(stored)
         .last_used_at(Some(laravel::now()))
@@ -189,7 +164,7 @@ pub async fn login<U: PasskeyUser>(
     auth.login(&user).remember(input.remember).await?;
     PasskeyUsed {
         passkey_id: passkey.id,
-        user_id: passkey.user_id.clone(),
+        user_id: passkey.user_id,
     }
     .dispatch()
     .await?;
@@ -199,17 +174,15 @@ pub async fn login<U: PasskeyUser>(
         .and_then(|intended| local_path(&intended))
         .or_else(|| local_path(&crate::config().redirect))
         .unwrap_or_else(|| "/".into());
+
     Ok(Json(json!({ "redirect": redirect })))
 }
 
 /// `POST /passkeys/register/options`: a challenge for a new passkey for the logged-in user.
 ///
-/// The passkey is made discoverable, so it can log in without a username, and a device that
-/// already holds one of the user's passkeys is told not to make another.
-///
 /// # Errors
 ///
-/// Fails when the config is invalid or the cache can't store the challenge.
+/// Fails when the cache can't store the challenge.
 pub async fn register_options<U: PasskeyUser>(
     Authenticated(user): Authenticated<U>,
     session: Session,
@@ -217,7 +190,7 @@ pub async fn register_options<U: PasskeyUser>(
     let existing = owned_by(&user).await?;
     let handle = match existing.first() {
         Some(passkey) => Uuid::parse_str(&passkey.user_handle)?,
-        None => random_handle()?,
+        None => Uuid::new_v4(),
     };
     let excluded = existing
         .iter()
@@ -231,18 +204,16 @@ pub async fn register_options<U: PasskeyUser>(
         &user.passkey_display_name(),
         Some(excluded),
     )?;
-    let mut challenge = serde_json::to_value(challenge)?;
     let pending = PendingRegistration {
         state,
         handle,
         user_key: Passkey::user_key_of(&user.auth_id())?,
     };
-    ceremony::start(&session, "register", &challenge_of(&challenge)?, &pending).await?;
+    ceremony::start(&session, "register", &challenge.public_key.challenge, &pending).await?;
 
-    if let Some(selection) = challenge
-        .pointer_mut("/publicKey/authenticatorSelection")
-        .and_then(Value::as_object_mut)
-    {
+    // Discoverable, so the passkey logs in without a username.
+    let mut challenge = serde_json::to_value(challenge)?;
+    if let Some(selection) = challenge["publicKey"]["authenticatorSelection"].as_object_mut() {
         selection.insert("residentKey".into(), "required".into());
         selection.insert("requireResidentKey".into(), true.into());
     }
@@ -250,48 +221,41 @@ pub async fn register_options<U: PasskeyUser>(
     Ok(Json(challenge))
 }
 
-/// `POST /passkeys`: saves the new passkey the browser made for the logged-in user.
+/// `POST /passkeys`: saves the new passkey for the logged-in user.
 ///
 /// # Errors
 ///
-/// Fails with a 422 when there's no challenge to answer, the answer doesn't check out, or the
-/// passkey is already saved.
+/// Fails with a 422 when the answer doesn't check out or the passkey is already saved.
 pub async fn register<U: PasskeyUser>(
     Authenticated(user): Authenticated<U>,
     session: Session,
     Json(input): Json<Registration>,
 ) -> laravel::Result<Json<PasskeyView>> {
     let failed = || laravel::abort_with(422, "This passkey couldn't be added. Please try again.");
-    let Ok(answer) = serde_json::from_value::<RegisterPublicKeyCredential>(input.credential) else {
-        return Err(failed());
-    };
-    let Some(pending) =
-        ceremony::finish::<PendingRegistration>(&session, "register", &answer.response.client_data_json).await?
-    else {
-        return Err(failed());
-    };
-    // The challenge was made for the user who asked for it, not whoever holds the session now.
+    let answer: RegisterPublicKeyCredential = serde_json::from_value(input.credential).map_err(|_| failed())?;
+    let pending: PendingRegistration = ceremony::finish(&session, "register", &answer.response.client_data_json)
+        .await?
+        .ok_or_else(failed)?;
+    // The challenge belongs to the user who asked for it.
     let user_key = Passkey::user_key_of(&user.auth_id())?;
     if pending.user_key != user_key {
         return Err(failed());
     }
-    // A passkey the device didn't store can't log in without a username, so it's no use here.
+    // A passkey the device didn't store can't log in without a username.
     if answer.extensions.cred_props.as_ref().and_then(|props| props.rk) == Some(false) {
         return Err(failed());
     }
-    let Ok(credential) = crate::webauthn()?.finish_passkey_registration(&answer, &pending.state) else {
-        return Err(failed());
-    };
+    let credential = crate::webauthn()?
+        .finish_passkey_registration(&answer, &pending.state)
+        .map_err(|_| failed())?;
 
     // WebAuthn caps passkey IDs at 1023 bytes; webauthn-rs lets longer ones through.
-    if credential.cred_id().len() > MAX_CREDENTIAL_ID {
-        return Err(failed());
-    }
     let hash = sha256_hex(credential.cred_id());
-    if Passkey::query()
-        .filter(Passkey::credential_hash.eq(hash.clone()))
-        .exists()
-        .await?
+    if credential.cred_id().len() > 1023
+        || Passkey::query()
+            .filter(Passkey::credential_hash.eq(hash.clone()))
+            .exists()
+            .await?
     {
         return Err(failed());
     }
@@ -301,7 +265,10 @@ pub async fn register<U: PasskeyUser>(
         .map(|name| name.trim().chars().take(100).collect::<String>())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "Passkey".into());
-    let user_id = id_text(&user.auth_id())?;
+    let user_id = match serde_json::to_value(user.auth_id())? {
+        Value::String(id) => id,
+        id => id.to_string(),
+    };
     let passkey = create!(Passkey {
         user_key,
         user_id: user_id.clone(),
@@ -361,62 +328,28 @@ async fn owned_by<U: PasskeyUser>(user: &U) -> laravel::Result<Vec<Passkey>> {
         .await
 }
 
-/// The base64url challenge in options made for the browser.
-fn challenge_of(options: &Value) -> laravel::Result<String> {
-    options
-        .pointer("/publicKey/challenge")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| laravel::abort_with(500, "the passkey options have no challenge"))
-}
-
-/// A random user handle: a passkey only carries this, never the user's ID or email.
-fn random_handle() -> laravel::Result<Uuid> {
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes)?;
-    Ok(Uuid::from_bytes(bytes))
-}
-
-/// Whether the browser says the passkey was used in a frame from another site. The browser only
-/// sends `crossOrigin` when it's known, so a missing value counts as `false`.
-fn cross_origin(client_data_json: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(client_data_json)
-        .ok()
-        .and_then(|data| data.get("crossOrigin")?.as_bool())
-        .unwrap_or(false)
-}
-
-/// `target` as a path on this site, such as `/dashboard?tab=keys#recovery`, or `None` when it
-/// points anywhere else. A relative target is resolved against the first allowed origin, and the
-/// result must be on an allowed origin, over HTTP or HTTPS.
+/// `target` as a path on one of the allowed origins, with its query and fragment, or `None`.
 fn local_path(target: &str) -> Option<String> {
-    // Browsers drop tabs and newlines from URLs, so `/\t/evil.test` would go to `//evil.test`.
+    // Browsers drop tabs and newlines, so `/\t/evil.test` would go to `//evil.test`.
     if target.chars().any(|char| char.is_ascii_control()) {
         return None;
     }
-    let config = crate::config();
-    let origins: Vec<Url> = if config.origins.is_empty() {
-        vec![laravel::config().app.url.clone()]
-    } else {
-        config.origins
-    }
-    .iter()
-    .filter_map(|origin| Url::parse(origin.trim()).ok())
-    .collect();
-
+    let origins = crate::origins();
     let url = origins.first()?.join(target).ok()?;
     let allowed =
         matches!(url.scheme(), "http" | "https") && origins.iter().any(|origin| origin.origin() == url.origin());
-    let mut path = url.path().to_string();
     // A path starting `//` is another site to a browser.
-    if !allowed || path.starts_with("//") {
+    if !allowed || url.path().starts_with("//") {
         return None;
     }
+
+    let mut path = url.path().to_owned();
     if let Some(query) = url.query() {
         path = format!("{path}?{query}");
     }
     if let Some(fragment) = url.fragment() {
         path = format!("{path}#{fragment}");
     }
+
     Some(path)
 }

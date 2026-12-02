@@ -1,24 +1,22 @@
 use laravel::model::model;
 use laravel::time::Timestamp;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
 
-/// A passkey a user added: one row of the `passkeys` table.
-///
-/// `credential` holds the public key and the sign counter as JSON. The private key never leaves
-/// the user's device.
+/// A passkey a user added. The private key never leaves the user's device.
 #[model]
 pub struct Passkey {
     /// The row ID.
     pub id: i64,
     /// The owner's ID as text, so integer, UUID and ULID keys all fit.
     pub user_id: String,
-    /// The SHA-256 of `user_id`, in lowercase hex. Find a user's passkeys by this, with
-    /// [`Passkey::user_key_of`], since some databases compare `user_id` loosely.
+    /// The owner's key, from [`Passkey::user_key_of`]. Find a user's passkeys by this, not by
+    /// `user_id`, which some collations compare loosely.
     pub user_key: String,
-    /// The random ID the authenticator stores for the owner. A user's later passkeys reuse the
-    /// handle of their first.
+    /// The random handle the authenticator stores for the owner.
     pub user_handle: String,
-    /// The SHA-256 of the passkey's ID, in lowercase hex. The ID itself is in `credential`.
+    /// The SHA-256 of the passkey's ID, in hex.
     pub credential_hash: String,
     /// The name the user gave it, such as `iPhone`.
     pub name: String,
@@ -34,8 +32,7 @@ pub struct Passkey {
 }
 
 impl Passkey {
-    /// The `user_key` of the user with this ID, such as `42` or a ULID. It hashes the ID's JSON,
-    /// so the number `42` and the string `"42"` are different owners.
+    /// The `user_key` of the user with this ID: the SHA-256 of its JSON, so `42` and `"42"` differ.
     ///
     /// # Errors
     ///
@@ -45,9 +42,8 @@ impl Passkey {
     }
 }
 
-/// The owner's ID: the reading of `user_id` whose key is the stored `user_key`, so an ID type
-/// that holds both numbers and strings gets back the one it stored.
-pub(crate) fn owner_id<Id: Serialize + serde::de::DeserializeOwned>(passkey: &Passkey) -> Option<Id> {
+/// The owner's ID: the reading of `user_id`, as a string or as JSON, that matches `user_key`.
+pub(crate) fn owner_id<Id: Serialize + DeserializeOwned>(passkey: &Passkey) -> Option<Id> {
     let as_string = serde_json::from_value(serde_json::Value::String(passkey.user_id.clone())).ok();
     let as_json = serde_json::from_str(&passkey.user_id).ok();
 
@@ -57,23 +53,10 @@ pub(crate) fn owner_id<Id: Serialize + serde::de::DeserializeOwned>(passkey: &Pa
         .find(|id| Passkey::user_key_of(id).is_ok_and(|key| key == passkey.user_key))
 }
 
-/// The lowercase hex SHA-256 of `bytes`, as `credential_hash` and `user_key` hold it.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::Digest as _;
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    sha2::Sha256::digest(bytes)
+    Sha256::digest(bytes)
         .iter()
-        .flat_map(|byte| [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0xf)]])
-        .map(char::from)
-        .collect()
-}
-
-/// The ID text a user's ID is stored as: strings without their quotes, numbers as digits.
-pub(crate) fn id_text<Id: Serialize>(id: &Id) -> laravel::Result<String> {
-    Ok(match serde_json::to_value(id)? {
-        serde_json::Value::String(text) => text,
-        other => other.to_string(),
-    })
+        .fold(String::new(), |hex, byte| hex + &format!("{byte:02x}"))
 }
 
 #[cfg(test)]
@@ -93,8 +76,8 @@ mod tests {
             name: String::new(),
             credential: String::new(),
             last_used_at: None,
-            created_at: laravel::time::Timestamp::UNIX_EPOCH,
-            updated_at: laravel::time::Timestamp::UNIX_EPOCH,
+            created_at: Timestamp::UNIX_EPOCH,
+            updated_at: Timestamp::UNIX_EPOCH,
             __connection: Default::default(),
         }
     }
