@@ -3,7 +3,7 @@
 [![crates.io](https://img.shields.io/crates/v/laravel-passkeys-rust.svg?style=flat-square)](https://crates.io/crates/laravel-passkeys-rust)
 [![docs.rs](https://img.shields.io/docsrs/laravel-passkeys-rust?style=flat-square)](https://docs.rs/laravel-passkeys-rust)
 
-Passkey login for [Laravel for Rust](https://laravel.com/rust), without a password or a username. Users log in with Face ID, Touch ID, Windows Hello or their phone.
+Laravel Passkeys for Rust adds passkey login to a [Laravel for Rust](https://laravel.com/rust) app, without a password or a username. Users log in with Face ID, Touch ID, Windows Hello or their phone.
 
 ## Installation
 
