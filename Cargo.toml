@@ -1,0 +1,47 @@
+[package]
+name = "laravel-passkeys-rust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Passkey login without passwords or usernames, for Laravel for Rust"
+authors = ["Mischa Sigtermans"]
+license = "MIT"
+repository = "https://github.com/mischasigtermans/laravel-passkeys-rust"
+documentation = "https://docs.rs/laravel-passkeys-rust"
+readme = "README.md"
+keywords = ["passkeys", "webauthn", "laravel", "authentication", "passwordless"]
+categories = ["authentication", "web-programming"]
+include = ["/src/", "/database/", "/resources/", "/tests/", "/build.rs", "/README.md", "/LICENSE", "/CHANGELOG.md"]
+
+[lib]
+name = "laravel_passkeys"
+
+[package.metadata.docs.rs]
+# Laravel for Rust's `database` feature needs a driver to compile on its own; an app always has one.
+features = ["laravel/database-sqlite"]
+
+[dependencies]
+base64 = "0.23"
+getrandom = "0.4"
+laravel = { package = "laravel-rust", version = "0.1.4", default-features = false, features = ["database"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+webauthn-rs = { version = "0.6.2", default-features = false, features = ["conditional-ui", "danger-allow-state-serialisation"] }
+
+[dev-dependencies]
+ciborium = "0.2"
+laravel = { package = "laravel-rust", version = "0.1.4", default-features = false, features = ["database-sqlite"] }
+p256 = { version = "0.14", features = ["ecdsa"] }
+sha2 = "0.11"
+tokio = { version = "1", features = ["macros"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Keep the extractor in the framework's async trait syntax.
+unused_async_trait_impl = "allow"
