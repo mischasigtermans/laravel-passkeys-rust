@@ -70,6 +70,18 @@
     return result;
   }
 
+  // A page on this site, or "/" when the server names anywhere else.
+  function sameOrigin(target) {
+    if (typeof target !== "string") return "/";
+    try {
+      const url = new URL(target, window.location.href);
+      if (url.origin === window.location.origin && (url.protocol === "https:" || url.protocol === "http:")) {
+        return url.href;
+      }
+    } catch (error) {}
+    return "/";
+  }
+
   async function login(options) {
     options = options || {};
     const challenge = await post("/login/options", { autofill: !!options.autofill });
@@ -78,7 +90,7 @@
       ...(options.autofill ? { mediation: "conditional" } : {}),
     });
     const result = await post("/login", { credential: json(credential), remember: !!options.remember });
-    if (options.redirect !== false) window.location.assign(result.redirect);
+    if (options.redirect !== false) window.location.assign(sameOrigin(result.redirect));
     return result;
   }
 

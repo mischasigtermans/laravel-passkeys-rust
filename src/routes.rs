@@ -14,7 +14,7 @@ use webauthn_rs::prelude::{
     RegisterPublicKeyCredential, Uuid,
 };
 
-use crate::model::{Passkey, id_text, parse_id};
+use crate::model::{Passkey, credential_hash, id_text, parse_id};
 use crate::{PasskeyRegistered, PasskeyUsed, PasskeyUser, ceremony};
 
 /// The one message every failed passkey login gets, so a failure says nothing about which
@@ -76,10 +76,6 @@ pub struct Registration {
     pub name: Option<String>,
 }
 
-/// The longest passkey ID the `passkeys` table holds, in base64url characters. Real passkeys
-/// have IDs of 16 to 64 bytes.
-const MAX_CREDENTIAL_ID: usize = 255;
-
 #[derive(Serialize, Deserialize)]
 struct PendingRegistration {
     state: PasskeyRegistration,
@@ -136,12 +132,16 @@ pub async fn login<U: PasskeyUser>(
     else {
         return Err(failed());
     };
+    // A page on another site that embeds this one in a frame can't log in with it.
+    if cross_origin(&answer.response.client_data_json) {
+        return Err(failed());
+    }
     let webauthn = crate::webauthn()?;
     let Ok((handle, credential_id)) = webauthn.identify_discoverable_authentication(&answer) else {
         return Err(failed());
     };
-    let Some(mut passkey) = Passkey::query()
-        .filter(Passkey::credential_id.eq(encode(credential_id)))
+    let Some(passkey) = Passkey::query()
+        .filter(Passkey::credential_hash.eq(credential_hash(credential_id)))
         .first()
         .await?
     else {
@@ -170,12 +170,18 @@ pub async fn login<U: PasskeyUser>(
     if credential.update_credential(&result) == Some(true) {
         stored = serde_json::to_string(&credential)?;
     }
-    let now = laravel::now();
-    laravel::model::update!(passkey {
-        credential: stored,
-        last_used_at: Some(now)
-    })
-    .await?;
+    // Only the row as it was read: a passkey removed since, or one another login moved on since,
+    // logs nobody in. MySQL counts matched rows here, not changed ones.
+    let updated = Passkey::query()
+        .filter(Passkey::id.eq(passkey.id))
+        .filter(Passkey::credential.eq(passkey.credential.clone()))
+        .update()
+        .credential(stored)
+        .last_used_at(Some(laravel::now()))
+        .await?;
+    if updated != 1 {
+        return Err(failed());
+    }
 
     auth.login(&user).remember(input.remember).await?;
     PasskeyUsed {
@@ -187,7 +193,9 @@ pub async fn login<U: PasskeyUser>(
 
     let redirect = session
         .pull::<String>("url.intended")
-        .unwrap_or_else(|| crate::config().redirect);
+        .and_then(|intended| local_path(&intended))
+        .or_else(|| local_path(&crate::config().redirect))
+        .unwrap_or_else(|| "/".into());
     Ok(Json(json!({ "redirect": redirect })))
 }
 
@@ -272,12 +280,9 @@ pub async fn register<U: PasskeyUser>(
         return Err(failed());
     };
 
-    let credential_id = encode(credential.cred_id());
-    if credential_id.len() > MAX_CREDENTIAL_ID {
-        return Err(failed());
-    }
+    let hash = credential_hash(credential.cred_id());
     if Passkey::query()
-        .filter(Passkey::credential_id.eq(credential_id.clone()))
+        .filter(Passkey::credential_hash.eq(hash.clone()))
         .exists()
         .await?
     {
@@ -292,7 +297,7 @@ pub async fn register<U: PasskeyUser>(
     let passkey = create!(Passkey {
         user_id: user_id.clone(),
         user_handle: pending.handle.to_string(),
-        credential_id,
+        credential_hash: hash,
         name,
         credential: serde_json::to_string(&credential)?,
         last_used_at: None::<Timestamp>,
@@ -363,7 +368,41 @@ fn random_handle() -> laravel::Result<Uuid> {
     Ok(Uuid::from_bytes(bytes))
 }
 
-fn encode(bytes: &[u8]) -> String {
-    use base64::Engine as _;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+/// Whether the browser says the passkey was used in a frame from another site. The browser only
+/// sends `crossOrigin` when it's known, so a missing value counts as `false`.
+fn cross_origin(client_data_json: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(client_data_json)
+        .ok()
+        .and_then(|data| data.get("crossOrigin")?.as_bool())
+        .unwrap_or(false)
+}
+
+/// `target` as a path on this site, such as `/dashboard?tab=keys`, or `None` when it points
+/// anywhere else. A full URL counts when its origin is one passkeys are allowed on.
+fn local_path(target: &str) -> Option<String> {
+    let path = match webauthn_rs::prelude::Url::parse(target) {
+        Ok(url) => {
+            let config = crate::config();
+            let app_url = laravel::config().app.url.clone();
+            let origins = if config.origins.is_empty() {
+                vec![app_url]
+            } else {
+                config.origins
+            };
+            let allowed = origins.iter().any(|origin| {
+                webauthn_rs::prelude::Url::parse(origin.trim()).is_ok_and(|origin| origin.origin() == url.origin())
+            });
+            if !allowed {
+                return None;
+            }
+            match url.query() {
+                Some(query) => format!("{}?{query}", url.path()),
+                None => url.path().to_string(),
+            }
+        }
+        Err(_) => target.to_string(),
+    };
+
+    // `//host` and `/\host` are other sites to a browser.
+    (path.starts_with('/') && !path.starts_with("//") && !path.starts_with("/\\")).then_some(path)
 }

@@ -93,7 +93,7 @@ To offer passkeys in the email field's autofill as well, mark the field and star
 <script>Passkeys.autofill();</script>
 ```
 
-After a login, the user goes to the page they tried to visit before the login page, or to `PASSKEYS_REDIRECT`.
+After a login, the user goes to the page they tried to visit before the login page, or to `PASSKEYS_REDIRECT`. Either one must be a page on this site. Anything else sends the user to `/`, and the script checks this again before it leaves the page.
 
 ### Listing and removing passkeys
 
@@ -115,7 +115,7 @@ Passkey::query()
 
 ### Routes
 
-The routes go in the `web` group, under `/passkeys`. Pass another path with `PasskeysServiceProvider::<User>::new().prefix("/auth/passkeys")`.
+The routes go under `/passkeys`. Pass another path with `PasskeysServiceProvider::<User>::new().prefix("/auth/passkeys")`. The script runs without middleware, so it sets no cookies and a shared cache can keep it. The other routes go in the `web` group.
 
 | Route | Who | What |
 | --- | --- | --- |
@@ -127,15 +127,29 @@ The routes go in the `web` group, under `/passkeys`. Pass another path with `Pas
 | `GET /passkeys` | users | The user's passkeys |
 | `DELETE /passkeys/{passkey}` | users | Removes one of the user's passkeys |
 
-The routes for users only need a logged-in session. To ask for more before a passkey is added or removed, such as a password confirmed in the last few minutes, give them middleware:
+The routes for users only need a logged-in session. So anyone who holds that session, such as someone who stole the cookie, can add a passkey of their own and keep the account. Require a recent password confirmation or another reauthentication on these routes with `middleware()`.
 
-```rust
-# use laravel_passkeys::PasskeysServiceProvider;
+Here the password confirmation page puts the time in the session when the user confirms, and the middleware lets through only a confirmation from the last 15 minutes:
+
+```rust,no_run
 # struct User;
-# #[allow(non_snake_case)]
-# let ConfirmedPassword = laravel::http::middleware::Throttle::per_minute(5);
-PasskeysServiceProvider::<User>::new().middleware(ConfirmedPassword);
+use laravel::http::{Next, Request, Response, middleware};
+use laravel_passkeys::PasskeysServiceProvider;
+
+#[middleware]
+pub async fn password_confirmed(request: Request, next: Next) -> laravel::Result<Response> {
+    // Your confirmation page sets this, to `laravel::now().timestamp().as_second()`.
+    let confirmed_at = request.session()?.get::<i64>("auth.password_confirmed_at").unwrap_or(0);
+    let now = laravel::now().timestamp().as_second();
+    laravel::abort_if(now - confirmed_at > 15 * 60, 423)?;
+
+    Ok(next.run(request).await)
+}
+
+PasskeysServiceProvider::<User>::new().middleware(password_confirmed);
 ```
+
+Think about the first passkey too. A user who signed up without a password, say with a magic link, has no password to confirm. Ask them for another proof, such as a code sent to their email, before they add it.
 
 To mount the routes yourself, use `without_routes()`. It keeps the table and the config, and the handlers are public: `laravel_passkeys::login::<User>`, `register::<User>` and the rest.
 
@@ -157,17 +171,23 @@ Set any of these in `.env`:
 
 A passkey made for `example.com` works on `example.com` and its subdomains only. Set `PASSKEYS_RP_ID` before your first user adds a passkey: changing it later leaves every existing passkey unusable.
 
-Browsers only offer passkeys over HTTPS or on `localhost`. The application won't start with an origin that is neither, or one that isn't on the domain.
+Browsers only offer passkeys over HTTPS or on `localhost`. The application won't start with an origin that is neither HTTPS nor `http://localhost` (or a `.localhost` subdomain). It won't start either when an origin's host isn't the domain or one of its subdomains, wherever that origin is in the list.
+
+The `user_id` column compares byte for byte, so `abc` and `ABC` are different users. On MySQL and MariaDB the migration gives it the `utf8mb4_bin` collation to make that so.
 
 ## Security
 
 - Every login and every new passkey needs user verification, with a face, a finger or a PIN.
-- A challenge lives on the server, in the cache, for one answer only, and only in the session that asked for it. The same answer sent twice, even at the same moment, logs in once. A session keeps its last five challenges open, so a login page in two tabs works.
-- A challenge to add a passkey belongs to the user who asked for it.
+- A challenge lives on the server, in the cache, for one answer only, and only in the session that asked for it. The same answer sent twice, even at the same moment, logs in once. A session keeps its last five challenges open, so a login page in two tabs works. An older challenge is removed from the cache when a sixth one opens.
+- A challenge to add a passkey belongs to the user who asked for it. A login challenge belongs to no user, since the login page doesn't know who's logging in. The passkey's answer says whose it is.
+- A login only counts if the passkey is still saved as it was read. A passkey removed during a login, or used by another login at the same moment, logs nobody in.
+- A login from a page on another site that embeds this one in a frame is refused.
 - A passkey whose sign counter goes backwards looks copied, and is refused.
 - Every failed login gets the same message, so a failure says nothing about which passkeys or users exist.
-- The device stores a random handle for the user, never their ID or email.
+- The device stores a random handle for the user, never their ID or email. A user's later passkeys reuse the handle of their first. Two first passkeys added at the same moment can get different handles, and both still work.
+- Passkey IDs up to the 1023 bytes WebAuthn allows fit. The table looks a passkey up by the SHA-256 of its ID.
 - Each login route, and the route that starts adding a passkey, allows 30 requests a minute per client.
+- The routes that add and remove passkeys only need a logged-in session, unless you add reauthentication with `middleware()`.
 - The private key never leaves the user's device. The table holds the public key.
 
 ## Testing
@@ -176,7 +196,7 @@ Browsers only offer passkeys over HTTPS or on `localhost`. The application won't
 cargo test --features laravel/database-sqlite
 ```
 
-`tests/passkeys.rs` registers and logs in with a passkey made in software, through the routes an app gets. It checks a replayed answer, a copied passkey, another site's origin, an unknown passkey, a handle that isn't the owner's, the same answer sent twice at once, an answer from another session, two challenges open at once, a passkey added twice, to another account or without being stored on the device, removing passkeys, middleware on the routes and the config limits.
+`tests/passkeys.rs` registers and logs in with a passkey made in software, through the routes an app gets. It checks a replayed answer, a copied passkey, another site's origin, a login from another site's frame, an unknown passkey, a handle that isn't the owner's, the same answer sent twice at once, a passkey removed during its login, an answer from another session, two challenges open at once, a closed challenge leaving the cache, a passkey with a 1023-byte ID, a passkey added twice, to another account or without being stored on the device, removing passkeys, redirects to other sites, the script's caching, middleware on the routes and the config limits.
 
 ## Credits
 

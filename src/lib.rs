@@ -107,7 +107,8 @@ impl PasskeysConfig {
     /// # Errors
     ///
     /// Fails when the timeout is outside 30 to 600 seconds, the domain or an origin isn't valid,
-    /// an origin isn't HTTPS or `localhost`, or an origin isn't on the domain.
+    /// an origin isn't HTTPS or `http://localhost`, or an origin's host isn't the domain or one
+    /// of its subdomains.
     pub fn webauthn(&self, app_url: &str, app_name: &str) -> Result<Webauthn, Error> {
         if !(30..=600).contains(&self.timeout) {
             return Err(Error::InvalidConfig(
@@ -132,11 +133,23 @@ impl PasskeysConfig {
         };
 
         for origin in &origins {
-            let secure = origin.scheme() == "https"
-                || matches!(origin.host_str(), Some(host) if host == "localhost" || host.ends_with(".localhost"));
-            if !secure {
+            let local = matches!(origin.host_str(), Some(host) if host == "localhost" || host.ends_with(".localhost"));
+            if !(origin.scheme() == "https" || origin.scheme() == "http" && local) {
                 return Err(Error::InvalidConfig(format!(
                     "`{origin}` must be HTTPS or localhost: browsers only offer passkeys there"
+                )));
+            }
+            // The host must be the domain or one of its subdomains, so `notexample.com` isn't on
+            // `example.com`.
+            let on_domain = origin.domain().is_some_and(|host| {
+                host == rp_id
+                    || host
+                        .strip_suffix(rp_id.as_str())
+                        .is_some_and(|rest| rest.ends_with('.'))
+            });
+            if !on_domain {
+                return Err(Error::InvalidConfig(format!(
+                    "`{origin}` isn't on the domain `{rp_id}`"
                 )));
             }
         }
@@ -152,7 +165,7 @@ impl PasskeysConfig {
 
         builder
             .build()
-            .map_err(|_| Error::InvalidConfig(format!("an origin in PASSKEYS_ORIGINS isn't on the domain `{rp_id}`")))
+            .map_err(|_| Error::InvalidConfig(format!("the domain `{rp_id}` isn't valid")))
     }
 }
 
@@ -185,7 +198,9 @@ pub struct PasskeyUsed {
 
 /// Registers the passkeys routes, migration and config for the user model `U`.
 ///
-/// The routes go in the `web` group, under `/passkeys` or the [`prefix`](Self::prefix) you give:
+/// The routes go under `/passkeys` or the [`prefix`](Self::prefix) you give. The script runs
+/// without middleware, so it sets no cookies and caches can share it. The rest go in the `web`
+/// group:
 ///
 /// | Route | Who | What |
 /// | --- | --- | --- |
@@ -197,8 +212,9 @@ pub struct PasskeyUsed {
 /// | `GET /passkeys` | users | the user's passkeys |
 /// | `DELETE /passkeys/{passkey}` | users | removes one of the user's passkeys |
 ///
-/// The routes for users only need a logged-in session. To ask for more before a user adds or
-/// removes a passkey, such as a recently confirmed password, add [`middleware`](Self::middleware).
+/// The routes for users only need a logged-in session, so anyone holding that session can add a
+/// passkey and keep the account. Require a recently confirmed password, or another check, with
+/// [`middleware`](Self::middleware).
 pub struct PasskeysServiceProvider<U> {
     prefix: String,
     middleware: MiddlewareGroup,
@@ -243,6 +259,9 @@ impl<U> PasskeysServiceProvider<U> {
 
     /// Runs `middleware` before the routes that add, list and remove a user's passkeys. Call it
     /// again to add more.
+    ///
+    /// Use it to ask for a recently confirmed password or another reauthentication, so a stolen
+    /// session can't add a passkey of its own.
     #[must_use]
     pub fn middleware(mut self, middleware: impl IntoMiddleware) -> Self {
         self.middleware = self.middleware.with(middleware);
@@ -270,11 +289,18 @@ impl<U: PasskeyUser> ServiceProvider for PasskeysServiceProvider<U> {
             return;
         }
 
+        // The script sets no session or CSRF cookie, so shared caches may keep it.
+        let prefix = self.prefix.clone();
+        app.routing().routes(move |route| {
+            route.prefix(&prefix).group(|route| {
+                route.get("/passkeys.js", script);
+            });
+        });
+
         let prefix = self.prefix.clone();
         let middleware = self.middleware.clone();
         app.routing().web(move |route| {
             route.prefix(&prefix).group(|route| {
-                route.get("/passkeys.js", script);
                 route
                     .post("/login/options", login_options)
                     .middleware(Throttle::per_minute(30).bucket("passkeys.login-options"));

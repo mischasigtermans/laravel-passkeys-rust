@@ -10,12 +10,14 @@ use serde::Serialize;
 pub struct Passkey {
     /// The row ID.
     pub id: i64,
-    /// The owner's ID as text, so integer, UUID and ULID keys all fit.
+    /// The owner's ID as text, so integer, UUID and ULID keys all fit. It compares byte for byte,
+    /// on MySQL and MariaDB too.
     pub user_id: String,
-    /// The random ID the authenticator stores for the owner, the same for all their passkeys.
+    /// The random ID the authenticator stores for the owner. A user's later passkeys reuse the
+    /// handle of their first.
     pub user_handle: String,
-    /// The passkey's ID, base64url.
-    pub credential_id: String,
+    /// The SHA-256 of the passkey's ID, in lowercase hex. The ID itself is in `credential`.
+    pub credential_hash: String,
     /// The name the user gave it, such as `iPhone`.
     pub name: String,
     /// The public key and sign counter, as JSON.
@@ -27,6 +29,17 @@ pub struct Passkey {
     pub created_at: Timestamp,
     /// When it last changed.
     pub updated_at: Timestamp,
+}
+
+/// The column `credential_hash` holds for a passkey ID.
+pub(crate) fn credential_hash(credential_id: &[u8]) -> String {
+    use sha2::Digest as _;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    sha2::Sha256::digest(credential_id)
+        .iter()
+        .flat_map(|byte| [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0xf)]])
+        .map(char::from)
+        .collect()
 }
 
 /// The ID text a user's ID is stored as: strings without their quotes, numbers as digits.

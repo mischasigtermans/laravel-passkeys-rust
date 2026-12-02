@@ -27,10 +27,11 @@ pub(crate) async fn start(
     let mut open = session.get::<Vec<String>>(&slot(kind)).unwrap_or_default();
     open.retain(|known| *known != challenge);
     open.push(challenge);
-    if open.len() > OPEN {
-        open.drain(..open.len() - OPEN);
-    }
+    let closed: Vec<String> = open.drain(..open.len().saturating_sub(OPEN)).collect();
     session.put(&slot(kind), &open);
+    for challenge in closed {
+        cache::forget(&key(kind, &challenge)).await?;
+    }
 
     Ok(())
 }

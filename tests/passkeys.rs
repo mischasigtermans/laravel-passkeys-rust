@@ -10,13 +10,16 @@ use laravel::hash::PasswordHash;
 use laravel::model::{create, model};
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
-use laravel_passkeys::{PasskeyUser, PasskeysServiceProvider};
+use laravel_passkeys::{Passkey, PasskeyUser, PasskeysConfig, PasskeysServiceProvider};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const ORIGIN: &str = "https://lab.test";
+
+/// A user whose passkeys go away while a login with one of them is being checked.
+const REMOVED_MID_LOGIN: &str = "removed@example.com";
 
 #[model]
 #[derive(Authenticatable)]
@@ -37,7 +40,16 @@ impl PasskeyUser for User {
     }
 
     async fn find_for_passkey(id: i64) -> laravel::Result<Option<Self>> {
-        User::find(id).await
+        let user = User::find(id).await?;
+        // Runs after the passkey is read and checked, and before it's saved, as a removal in
+        // another request could.
+        if user.as_ref().is_some_and(|user| user.email == REMOVED_MID_LOGIN) {
+            Passkey::query()
+                .filter(Passkey::user_id.eq(id.to_string()))
+                .delete()
+                .await?;
+        }
+        Ok(user)
     }
 }
 
@@ -81,13 +93,19 @@ async fn user(email: &str) -> User {
 struct Authenticator {
     key: SigningKey,
     id: Vec<u8>,
+    cross_origin: bool,
 }
 
 impl Authenticator {
     fn new(seed: u8) -> Self {
+        Self::with_id_length(seed, 16)
+    }
+
+    fn with_id_length(seed: u8, length: usize) -> Self {
         Self {
             key: SigningKey::from_slice(&[seed; 32]).unwrap(),
-            id: vec![seed; 16],
+            id: vec![seed; length],
+            cross_origin: false,
         }
     }
 
@@ -99,8 +117,8 @@ impl Authenticator {
         data
     }
 
-    fn client_data(kind: &str, challenge: &str, origin: &str) -> Vec<u8> {
-        json!({ "type": kind, "challenge": challenge, "origin": origin, "crossOrigin": false })
+    fn client_data(&self, kind: &str, challenge: &str, origin: &str) -> Vec<u8> {
+        json!({ "type": kind, "challenge": challenge, "origin": origin, "crossOrigin": self.cross_origin })
             .to_string()
             .into_bytes()
     }
@@ -139,7 +157,7 @@ impl Authenticator {
             "type": "public-key",
             "response": {
                 "attestationObject": URL_SAFE_NO_PAD.encode(attestation),
-                "clientDataJSON": URL_SAFE_NO_PAD.encode(Self::client_data("webauthn.create", challenge, ORIGIN)),
+                "clientDataJSON": URL_SAFE_NO_PAD.encode(self.client_data("webauthn.create", challenge, ORIGIN)),
             },
             "clientExtensionResults": {},
         })
@@ -148,7 +166,7 @@ impl Authenticator {
     fn login(&self, options: &Value, handle: &[u8], counter: u32, origin: &str) -> Value {
         let challenge = options["publicKey"]["challenge"].as_str().unwrap();
         let auth_data = Self::auth_data(0x05, counter, &[]);
-        let client_data = Self::client_data("webauthn.get", challenge, origin);
+        let client_data = self.client_data("webauthn.get", challenge, origin);
         let mut signed = auth_data.clone();
         signed.extend(Sha256::digest(&client_data).to_vec());
         let signature: Signature = self.key.sign(&signed);
@@ -509,4 +527,167 @@ async fn a_timeout_outside_the_bounds_stops_the_boot() {
 
         assert!(error.contains("30 to 600 seconds"), "{error}");
     }
+}
+
+#[laravel::test(app = create_app)]
+async fn the_script_sets_no_cookies_so_caches_can_share_it(app: Application) {
+    let response = app.get("/passkeys/passkeys.js").await;
+
+    response
+        .assert_status(200)
+        .assert_header("cache-control", "public, max-age=3600")
+        .assert_header_missing("set-cookie");
+}
+
+#[laravel::test(app = create_app)]
+async fn a_passkey_removed_during_its_login_logs_nobody_in(app: Application) {
+    let removed = user(REMOVED_MID_LOGIN).await;
+    let phone = Authenticator::new(7);
+    let handle = register(&app, &removed, &phone, "iPhone").await;
+
+    let options = app.post("/passkeys/login/options").json(json!({})).await;
+    app.post("/passkeys/login")
+        .json(json!({ "credential": phone.login(&options.json(), &handle, 1, ORIGIN) }))
+        .with_cookies_from(&options)
+        .await
+        .assert_status(422)
+        .assert_guest();
+}
+
+#[laravel::test(app = create_app)]
+async fn a_passkey_used_in_another_sites_frame_cant_log_in(app: Application) {
+    let taylor = user("taylor@example.com").await;
+    let mut phone = Authenticator::new(7);
+    let handle = register(&app, &taylor, &phone, "iPhone").await;
+    phone.cross_origin = true;
+
+    let options = app.post("/passkeys/login/options").json(json!({})).await;
+    app.post("/passkeys/login")
+        .json(json!({ "credential": phone.login(&options.json(), &handle, 1, ORIGIN) }))
+        .with_cookies_from(&options)
+        .await
+        .assert_status(422)
+        .assert_guest();
+}
+
+#[laravel::test(app = create_app)]
+async fn a_passkey_with_the_longest_id_webauthn_allows_logs_in(app: Application) {
+    let taylor = user("taylor@example.com").await;
+    let key = Authenticator::with_id_length(7, 1023);
+    let handle = register(&app, &taylor, &key, "Security key").await;
+    let stored = Passkey::query().first().await.unwrap().unwrap();
+    let hex = Sha256::digest(&key.id)
+        .iter()
+        .fold(String::new(), |hex, byte| hex + &format!("{byte:02x}"));
+    assert_eq!(stored.credential_hash, hex);
+
+    let options = app.post("/passkeys/login/options").json(json!({})).await;
+    app.post("/passkeys/login")
+        .json(json!({ "credential": key.login(&options.json(), &handle, 1, ORIGIN) }))
+        .with_cookies_from(&options)
+        .await
+        .assert_status(200)
+        .assert_authenticated_as(&taylor);
+}
+
+#[laravel::test(app = create_app)]
+async fn a_login_only_redirects_to_a_page_on_this_site(app: Application) {
+    let taylor = user("taylor@example.com").await;
+    let phone = Authenticator::new(7);
+    let handle = register(&app, &taylor, &phone, "iPhone").await;
+
+    let cases = [
+        ("https://lab.test/settings?tab=keys", "/settings?tab=keys"),
+        ("/settings", "/settings"),
+        ("https://evil.test/settings", "/"),
+        ("//evil.test/settings", "/"),
+        ("/\\evil.test/settings", "/"),
+        ("javascript:alert(1)", "/"),
+    ];
+    for (counter, (intended, expected)) in (1..).zip(cases) {
+        let options = app
+            .post("/passkeys/login/options")
+            .json(json!({}))
+            .with_session(json!({ "url": { "intended": intended } }))
+            .await;
+        let login = app
+            .post("/passkeys/login")
+            .json(json!({ "credential": phone.login(&options.json(), &handle, counter, ORIGIN) }))
+            .with_cookies_from(&options)
+            .await;
+        login.assert_status(200);
+        assert_eq!(login.json()["redirect"], expected, "{intended}");
+    }
+}
+
+#[laravel::test]
+async fn a_redirect_to_another_site_falls_back_to_the_home_page() {
+    let app = configure().with_envs([("PASSKEYS_REDIRECT", "//evil.test")]).create();
+    let (taylor, phone) = app
+        .scope(async || (user("taylor@example.com").await, Authenticator::new(7)))
+        .await;
+    let handle = register(&app, &taylor, &phone, "iPhone").await;
+
+    let options = app.post("/passkeys/login/options").json(json!({})).await;
+    let login = app
+        .post("/passkeys/login")
+        .json(json!({ "credential": phone.login(&options.json(), &handle, 1, ORIGIN) }))
+        .with_cookies_from(&options)
+        .await;
+    login.assert_status(200);
+    assert_eq!(login.json()["redirect"], "/");
+}
+
+#[test]
+fn every_origin_must_be_on_the_domain_whatever_its_place() {
+    let config = |rp_id: Option<&str>, origins: &[&str]| PasskeysConfig {
+        rp_id: rp_id.map(str::to_owned),
+        rp_name: None,
+        origins: origins.iter().map(|origin| (*origin).to_owned()).collect(),
+        timeout: 300,
+        redirect: "/".into(),
+    };
+
+    for rp_id in [None, Some("lab.test")] {
+        for origins in [
+            ["https://lab.test", "https://evil.test"],
+            ["https://evil.test", "https://lab.test"],
+            ["https://lab.test", "https://notlab.test"],
+        ] {
+            let error = config(rp_id, &origins).webauthn(ORIGIN, "Lab");
+            assert!(error.is_err(), "{rp_id:?} {origins:?}");
+        }
+    }
+    assert!(
+        config(Some("lab.test"), &["https://app.lab.test", "https://lab.test"])
+            .webauthn(ORIGIN, "Lab")
+            .is_ok()
+    );
+
+    // Only http and https count as localhost.
+    for origin in ["http://localhost:8000", "https://localhost", "http://app.localhost"] {
+        assert!(config(None, &[origin]).webauthn(ORIGIN, "Lab").is_ok(), "{origin}");
+    }
+    for origin in ["ftp://localhost", "ws://localhost", "http://lab.test"] {
+        assert!(config(None, &[origin]).webauthn(ORIGIN, "Lab").is_err(), "{origin}");
+    }
+}
+
+#[laravel::test(app = create_app)]
+async fn a_challenge_a_newer_one_closes_leaves_the_cache(app: Application) {
+    let first = app.post("/passkeys/login/options").json(json!({})).await;
+    let challenge = first.json()["publicKey"]["challenge"].as_str().unwrap().to_owned();
+    let key = format!("passkeys:login:{challenge}");
+    assert!(laravel::cache::has(&key).await.unwrap());
+
+    let mut last = first;
+    for _ in 0..5 {
+        last = app
+            .post("/passkeys/login/options")
+            .json(json!({}))
+            .with_cookies_from(&last)
+            .await;
+    }
+
+    assert!(!laravel::cache::has(&key).await.unwrap());
 }
