@@ -34,7 +34,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets --features laravel/database-sqlite -- -D warnings
-      - run: cargo test --locked --all-targets --features laravel/database-sqlite
+      # On Windows, laravel-rust 0.1.4 can't open an in-memory SQLite database
+      # (laravel/rust-framework#433), so the tests only compile there until a release fixes it.
+      - if: runner.os != 'Windows'
+        run: cargo test --locked --all-targets --features laravel/database-sqlite
+      - if: runner.os == 'Windows'
+        run: cargo test --locked --all-targets --features laravel/database-sqlite --no-run
       - run: cargo test --locked --doc --features laravel/database-sqlite
       - run: cargo doc --locked --no-deps --features laravel/database-sqlite
       - run: cargo package --locked --features laravel/database-sqlite
