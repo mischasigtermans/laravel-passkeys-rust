@@ -10,9 +10,11 @@ use serde::Serialize;
 pub struct Passkey {
     /// The row ID.
     pub id: i64,
-    /// The owner's ID as text, so integer, UUID and ULID keys all fit. It compares byte for byte,
-    /// on MySQL and MariaDB too.
+    /// The owner's ID as text, so integer, UUID and ULID keys all fit.
     pub user_id: String,
+    /// The SHA-256 of `user_id`, in lowercase hex. Find a user's passkeys by this, with
+    /// [`Passkey::user_key_of`], since some databases compare `user_id` loosely.
+    pub user_key: String,
     /// The random ID the authenticator stores for the owner. A user's later passkeys reuse the
     /// handle of their first.
     pub user_handle: String,
@@ -31,11 +33,22 @@ pub struct Passkey {
     pub updated_at: Timestamp,
 }
 
-/// The column `credential_hash` holds for a passkey ID.
-pub(crate) fn credential_hash(credential_id: &[u8]) -> String {
+impl Passkey {
+    /// The `user_key` of the user with this ID, such as `42` or a ULID.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the ID doesn't serialize.
+    pub fn user_key_of<Id: Serialize>(user_id: &Id) -> laravel::Result<String> {
+        Ok(sha256_hex(id_text(user_id)?.as_bytes()))
+    }
+}
+
+/// The lowercase hex SHA-256 of `bytes`, as `credential_hash` and `user_key` hold it.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest as _;
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    sha2::Sha256::digest(credential_id)
+    sha2::Sha256::digest(bytes)
         .iter()
         .flat_map(|byte| [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0xf)]])
         .map(char::from)

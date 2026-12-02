@@ -79,6 +79,49 @@ fn create_app() -> Application {
     configure().create()
 }
 
+/// A user keyed by a string, on a database that ignores trailing spaces in `user_id`.
+#[model]
+#[derive(Authenticatable)]
+pub struct Member {
+    pub id: String,
+    pub email: String,
+    #[serde(skip)]
+    pub password: PasswordHash,
+    #[serde(skip)]
+    pub remember_token: Option<RememberToken>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl PasskeyUser for Member {
+    fn passkey_name(&self) -> String {
+        self.id.clone()
+    }
+
+    async fn find_for_passkey(id: String) -> laravel::Result<Option<Self>> {
+        Member::find(id).await
+    }
+}
+
+fn create_member_app() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_URL", ORIGIN),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+        ])
+        .with_migrations(laravel::db::migrations!("tests/member_migrations"))
+        .refresh_database()
+        .with_auth(|auth, _| {
+            auth.session::<laravel::model::Users<Member>>();
+        })
+        .with_providers(|providers| {
+            providers.add(PasskeysServiceProvider::<Member>::new());
+        })
+        .create()
+}
+
 async fn user(email: &str) -> User {
     create!(User {
         email: email.to_string(),
@@ -591,6 +634,24 @@ async fn a_passkey_with_the_longest_id_webauthn_allows_logs_in(app: Application)
 }
 
 #[laravel::test(app = create_app)]
+async fn a_passkey_id_longer_than_webauthn_allows_is_refused(app: Application) {
+    let taylor = user("taylor@example.com").await;
+    let options = app
+        .post("/passkeys/register/options")
+        .json(json!({}))
+        .acting_as(&taylor)
+        .await;
+
+    app.post("/passkeys")
+        .json(json!({ "credential": Authenticator::with_id_length(7, 1024).register(&options.json()) }))
+        .acting_as(&taylor)
+        .with_cookies_from(&options)
+        .await
+        .assert_status(422);
+    assert_eq!(app.get("/passkeys").acting_as(&taylor).await.json(), json!([]));
+}
+
+#[laravel::test(app = create_app)]
 async fn a_login_only_redirects_to_a_page_on_this_site(app: Application) {
     let taylor = user("taylor@example.com").await;
     let phone = Authenticator::new(7);
@@ -598,6 +659,15 @@ async fn a_login_only_redirects_to_a_page_on_this_site(app: Application) {
 
     let cases = [
         ("https://lab.test/settings?tab=keys", "/settings?tab=keys"),
+        (
+            "https://lab.test/settings?tab=keys#recovery",
+            "/settings?tab=keys#recovery",
+        ),
+        ("/settings#recovery", "/settings#recovery"),
+        ("/\t/evil.test", "/"),
+        ("/\n/evil.test", "/"),
+        ("/\r\n/evil.test", "/"),
+        ("https://lab.test//evil.test", "/"),
         ("/settings", "/settings"),
         ("https://evil.test/settings", "/"),
         ("//evil.test/settings", "/"),
@@ -690,4 +760,74 @@ async fn a_challenge_a_newer_one_closes_leaves_the_cache(app: Application) {
     }
 
     assert!(!laravel::cache::has(&key).await.unwrap());
+}
+
+#[laravel::test(app = create_member_app)]
+async fn ids_that_differ_by_a_trailing_space_are_different_owners(app: Application) {
+    let member = async |id: &str| {
+        create!(Member {
+            id: id.to_string(),
+            email: format!("{}@example.com", id.trim()),
+            password: PasswordHash::from("not-a-password"),
+            remember_token: None::<RememberToken>,
+        })
+        .await
+        .unwrap()
+    };
+    let owner = member("key").await;
+    let other = member("key ").await;
+    let handle = "00000000-0000-0000-0000-000000000001";
+    let passkey = create!(Passkey {
+        user_id: owner.id.clone(),
+        user_key: Passkey::user_key_of(&owner.id).unwrap(),
+        user_handle: handle.to_string(),
+        credential_hash: "0".repeat(64),
+        name: "iPhone".to_string(),
+        credential: "{}".to_string(),
+        last_used_at: None::<Timestamp>,
+    })
+    .await
+    .unwrap();
+
+    // The column itself can't tell them apart, as on MariaDB.
+    let loose = Passkey::query()
+        .filter(Passkey::user_id.eq(other.id.clone()))
+        .count()
+        .await
+        .unwrap();
+    assert_eq!(loose, 1);
+
+    assert_eq!(app.get("/passkeys").acting_as(&other).await.json(), json!([]));
+    assert_eq!(
+        app.get("/passkeys")
+            .acting_as(&owner)
+            .await
+            .json()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    app.delete(format!("/passkeys/{}", passkey.id))
+        .acting_as(&other)
+        .await
+        .assert_status(404);
+    // A new passkey for the other member gets a handle of its own.
+    let options = app
+        .post("/passkeys/register/options")
+        .json(json!({}))
+        .acting_as(&other)
+        .await;
+    assert_ne!(
+        options.json()["publicKey"]["user"]["id"],
+        URL_SAFE_NO_PAD.encode(uuid_bytes(handle))
+    );
+}
+
+fn uuid_bytes(uuid: &str) -> Vec<u8> {
+    let hex = uuid.replace('-', "");
+    (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+        .collect()
 }

@@ -11,10 +11,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use webauthn_rs::prelude::{
     DiscoverableAuthentication, Passkey as Credential, PasskeyRegistration, PublicKeyCredential,
-    RegisterPublicKeyCredential, Uuid,
+    RegisterPublicKeyCredential, Url, Uuid,
 };
 
-use crate::model::{Passkey, credential_hash, id_text, parse_id};
+use crate::model::{Passkey, id_text, parse_id, sha256_hex};
 use crate::{PasskeyRegistered, PasskeyUsed, PasskeyUser, ceremony};
 
 /// The one message every failed passkey login gets, so a failure says nothing about which
@@ -75,6 +75,9 @@ pub struct Registration {
     #[serde(default)]
     pub name: Option<String>,
 }
+
+/// The longest passkey ID WebAuthn allows, in bytes.
+const MAX_CREDENTIAL_ID: usize = 1023;
 
 #[derive(Serialize, Deserialize)]
 struct PendingRegistration {
@@ -141,7 +144,7 @@ pub async fn login<U: PasskeyUser>(
         return Err(failed());
     };
     let Some(passkey) = Passkey::query()
-        .filter(Passkey::credential_hash.eq(credential_hash(credential_id)))
+        .filter(Passkey::credential_hash.eq(sha256_hex(credential_id)))
         .first()
         .await?
     else {
@@ -280,7 +283,11 @@ pub async fn register<U: PasskeyUser>(
         return Err(failed());
     };
 
-    let hash = credential_hash(credential.cred_id());
+    // WebAuthn caps passkey IDs at 1023 bytes; webauthn-rs lets longer ones through.
+    if credential.cred_id().len() > MAX_CREDENTIAL_ID {
+        return Err(failed());
+    }
+    let hash = sha256_hex(credential.cred_id());
     if Passkey::query()
         .filter(Passkey::credential_hash.eq(hash.clone()))
         .exists()
@@ -295,6 +302,7 @@ pub async fn register<U: PasskeyUser>(
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "Passkey".into());
     let passkey = create!(Passkey {
+        user_key: Passkey::user_key_of(&user.auth_id())?,
         user_id: user_id.clone(),
         user_handle: pending.handle.to_string(),
         credential_hash: hash,
@@ -336,7 +344,7 @@ pub async fn destroy<U: PasskeyUser>(
 ) -> laravel::Result<NoContent> {
     let deleted = Passkey::query()
         .filter(Passkey::id.eq(id))
-        .filter(Passkey::user_id.eq(id_text(&user.auth_id())?))
+        .filter(Passkey::user_key.eq(Passkey::user_key_of(&user.auth_id())?))
         .delete()
         .await?;
     laravel::abort_if(deleted == 0, 404)?;
@@ -346,7 +354,7 @@ pub async fn destroy<U: PasskeyUser>(
 
 async fn owned_by<U: PasskeyUser>(user: &U) -> laravel::Result<Vec<Passkey>> {
     Passkey::query()
-        .filter(Passkey::user_id.eq(id_text(&user.auth_id())?))
+        .filter(Passkey::user_key.eq(Passkey::user_key_of(&user.auth_id())?))
         .order_by(Passkey::id)
         .get()
         .await
@@ -377,32 +385,37 @@ fn cross_origin(client_data_json: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
-/// `target` as a path on this site, such as `/dashboard?tab=keys`, or `None` when it points
-/// anywhere else. A full URL counts when its origin is one passkeys are allowed on.
+/// `target` as a path on this site, such as `/dashboard?tab=keys#recovery`, or `None` when it
+/// points anywhere else. A relative target is resolved against the first allowed origin, and the
+/// result must be on an allowed origin, over HTTP or HTTPS.
 fn local_path(target: &str) -> Option<String> {
-    let path = match webauthn_rs::prelude::Url::parse(target) {
-        Ok(url) => {
-            let config = crate::config();
-            let app_url = laravel::config().app.url.clone();
-            let origins = if config.origins.is_empty() {
-                vec![app_url]
-            } else {
-                config.origins
-            };
-            let allowed = origins.iter().any(|origin| {
-                webauthn_rs::prelude::Url::parse(origin.trim()).is_ok_and(|origin| origin.origin() == url.origin())
-            });
-            if !allowed {
-                return None;
-            }
-            match url.query() {
-                Some(query) => format!("{}?{query}", url.path()),
-                None => url.path().to_string(),
-            }
-        }
-        Err(_) => target.to_string(),
-    };
+    // Browsers drop tabs and newlines from URLs, so `/\t/evil.test` would go to `//evil.test`.
+    if target.chars().any(|char| char.is_ascii_control()) {
+        return None;
+    }
+    let config = crate::config();
+    let origins: Vec<Url> = if config.origins.is_empty() {
+        vec![laravel::config().app.url.clone()]
+    } else {
+        config.origins
+    }
+    .iter()
+    .filter_map(|origin| Url::parse(origin.trim()).ok())
+    .collect();
 
-    // `//host` and `/\host` are other sites to a browser.
-    (path.starts_with('/') && !path.starts_with("//") && !path.starts_with("/\\")).then_some(path)
+    let url = origins.first()?.join(target).ok()?;
+    let allowed =
+        matches!(url.scheme(), "http" | "https") && origins.iter().any(|origin| origin.origin() == url.origin());
+    let mut path = url.path().to_string();
+    // A path starting `//` is another site to a browser.
+    if !allowed || path.starts_with("//") {
+        return None;
+    }
+    if let Some(query) = url.query() {
+        path = format!("{path}?{query}");
+    }
+    if let Some(fragment) = url.fragment() {
+        path = format!("{path}#{fragment}");
+    }
+    Some(path)
 }
