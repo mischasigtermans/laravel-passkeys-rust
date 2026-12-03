@@ -5,7 +5,7 @@
 
 Laravel Passkeys for Rust adds passkey login to a [Laravel for Rust](https://laravel.com/rust) app, without a password or a username. Users log in with Face ID, Touch ID, Windows Hello or their phone.
 
-Try it live on [demo.sigtermans.me](https://demo.sigtermans.me/).
+Try it live on [demo.sigtermans.me](https://demo.sigtermans.me/), and read more on [its project page](https://mischa.sigtermans.me/project/laravel-passkeys-rust).
 
 ## Installation
 
