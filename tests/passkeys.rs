@@ -54,6 +54,9 @@ impl PasskeyUser for User {
     }
 }
 
+laravel::db::migrations!(fn migrations = "tests/migrations");
+laravel::db::migrations!(fn member_migrations = "tests/member_migrations");
+
 fn configure() -> ApplicationBuilder {
     configure_with(PasskeysServiceProvider::<User>::new())
 }
@@ -66,7 +69,7 @@ fn configure_with(provider: PasskeysServiceProvider<User>) -> ApplicationBuilder
             ("DB_CONNECTION", "sqlite"),
             ("DATABASE_URL", "sqlite::memory:"),
         ])
-        .with_migrations(laravel::db::migrations!("tests/migrations"))
+        .with_migrations(migrations())
         .refresh_database()
         .with_auth(|auth, _| {
             auth.session::<laravel::model::Users<User>>();
@@ -112,7 +115,7 @@ fn create_member_app() -> Application {
             ("DB_CONNECTION", "sqlite"),
             ("DATABASE_URL", "sqlite::memory:"),
         ])
-        .with_migrations(laravel::db::migrations!("tests/member_migrations"))
+        .with_migrations(member_migrations())
         .refresh_database()
         .with_auth(|auth, _| {
             auth.session::<laravel::model::Users<Member>>();

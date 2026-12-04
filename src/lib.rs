@@ -260,13 +260,15 @@ impl<U> PasskeysServiceProvider<U> {
     }
 }
 
+laravel::db::migrations!(fn migrations = "database/migrations");
+
 impl<U: PasskeyUser> ServiceProvider for PasskeysServiceProvider<U> {
     fn config(&self, config: &mut Config, env: &Env) {
         config.discover(env!("CARGO_CRATE_NAME"), env);
     }
 
     fn register(&self, app: &mut Registrar) {
-        app.migrations().add(laravel::db::migrations!("database/migrations"));
+        app.migrations().add(migrations());
 
         if !self.routes {
             return;
