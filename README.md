@@ -9,7 +9,7 @@ Try it live on [demo.sigtermans.me](https://demo.sigtermans.me/), and read more 
 
 ## Installation
 
-Requires Rust 1.99 and `laravel-rust` 0.1.4 with a database driver.
+Requires Rust 1.99 and `laravel-rust` 0.2 with a database driver.
 
 ```sh
 cargo add laravel-passkeys-rust
