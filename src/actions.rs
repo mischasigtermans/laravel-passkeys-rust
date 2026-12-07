@@ -7,8 +7,7 @@
 //! let passkey = actions::verify_passkey(&credential, &options, Some(&user)).await?;
 //! ```
 
-use laravel::db::Values;
-use laravel::model::{__query, CreateBuilder};
+use laravel::model::{__delete, __query, CreateBuilder, UpdateBuilder};
 use laravel::time::Timestamp;
 use laravel::validation::InvalidInput;
 use serde_json::{Value, json};
@@ -223,26 +222,34 @@ pub async fn verify_passkey<U: PasskeyUser<P>, P: PasskeyModel>(
     stored.counter = stored.counter.max(result.counter());
     stored.backup_eligible = Some(result.backup_eligible());
     stored.backup_status = Some(result.backup_state());
-    // Only the row as it was read, so an assertion replayed at the same moment, or a passkey
-    // removed since, verifies nothing.
-    let updated = __query::<P>()
-        .filter(P::META.key.eq(id))
-        .filter(P::UPDATED_AT.eq(*P::UPDATED_AT.get(&passkey)))
-        .update_values(
-            Values::new()
-                .set(P::CREDENTIAL.name(), stored.to_value()?)
-                .set(P::LAST_USED_AT.name(), Some(laravel::now())),
-        )
+    let credential = stored.to_value()?;
+    let connection = match P::META.connection {
+        Some(name) => laravel::db::connection(name)?,
+        None => laravel::db::default_connection()?,
+    };
+    // A model save, as PHP's, under a lock on the row as it was read, so an assertion replayed at
+    // the same moment, or a passkey removed since, verifies nothing.
+    let passkey = connection
+        .transaction(async |_| {
+            let mut passkey = __query::<P>()
+                .filter(P::META.key.eq(id))
+                .filter(P::UPDATED_AT.eq(*P::UPDATED_AT.get(&passkey)))
+                .lock_for_update()
+                .first()
+                .await?
+                .ok_or_else(|| invalid(NOT_RECOGNIZED))?;
+            UpdateBuilder::new(&mut passkey)
+                .set(P::CREDENTIAL, credential)
+                .set(P::LAST_USED_AT, Some(laravel::now()))
+                .await?;
+            Ok(passkey)
+        })
         .await?;
-    if updated != 1 {
-        return Err(invalid(NOT_RECOGNIZED));
-    }
 
     let owner = __query::<U>()
         .find(user_id)
         .await?
         .ok_or_else(|| invalid(NOT_RECOGNIZED))?;
-    let passkey = __query::<P>().find(id).await?.ok_or_else(|| invalid(NOT_RECOGNIZED))?;
 
     PasskeyVerified {
         user: owner.clone(),
@@ -260,10 +267,7 @@ pub async fn verify_passkey<U: PasskeyUser<P>, P: PasskeyModel>(
 ///
 /// Fails when the database does.
 pub async fn delete_passkey<U: PasskeyUser<P>, P: PasskeyModel>(user: &U, passkey: P) -> laravel::Result<()> {
-    __query::<P>()
-        .filter(P::META.key.eq(*P::META.key.get(&passkey)))
-        .delete()
-        .await?;
+    __delete(passkey.clone()).await?;
 
     PasskeyDeleted {
         user: user.clone(),

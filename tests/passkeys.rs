@@ -2,6 +2,7 @@
 //! that `@laravel/passkeys` uses.
 #![allow(missing_docs)]
 
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -11,7 +12,7 @@ use laravel::auth::{Authenticatable, RememberToken};
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
 use laravel::http::{IntoResponse, Json, StatusCode};
-use laravel::model::{Column, Draft, Hooks, create, model};
+use laravel::model::{Changes, Column, Draft, Hooks, create, model};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
@@ -60,9 +61,25 @@ pub struct TeamPasskey {
     pub updated_at: Timestamp,
 }
 
+/// The `TeamPasskey` hooks that ran, in order.
+static TEAM_HOOKS: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+
 impl Hooks for TeamPasskey {
     async fn creating(passkey: &mut Draft<Self>) -> laravel::Result<()> {
         passkey.set(TeamPasskey::team, Some("lab".to_string()));
+        TEAM_HOOKS.lock().unwrap().push("creating");
+        Ok(())
+    }
+
+    async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {
+        if changes.has(TeamPasskey::last_used_at) {
+            TEAM_HOOKS.lock().unwrap().push("updating");
+        }
+        Ok(())
+    }
+
+    async fn deleting(&self) -> laravel::Result<()> {
+        TEAM_HOOKS.lock().unwrap().push("deleting");
         Ok(())
     }
 }
@@ -860,6 +877,9 @@ async fn a_custom_passkey_model_stores_logs_in_lists_and_deletes_passkeys(app: A
         .await
         .assert_status(200);
     assert!(!TeamPasskey::query().exists().await.unwrap());
+
+    // The sign counter update and the deletion are model writes, as PHP's `save()` and `delete()`.
+    assert_eq!(*TEAM_HOOKS.lock().unwrap(), ["creating", "updating", "deleting"]);
 }
 
 #[laravel::test]

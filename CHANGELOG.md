@@ -2,17 +2,18 @@
 
 ## [0.4.0] - 2026-12-07
 
-Ports three customizations of `laravel/passkeys` 0.3 that 0.3.0 left out: custom responses, a custom passkey model and authenticator selection. An app that uses none of them behaves as before.
+Ports three customizations of `laravel/passkeys` 0.3 that 0.3.0 left out: custom responses, a custom passkey model and authenticator selection. An app that uses none of them behaves as before, except that `Updated<Passkey>` and `Deleted<Passkey>` now fire.
 
 **Added**
 - Response closures, as PHP's response contracts: `login_response_using()`, `confirmation_response_using()`, `registration_response_using()` and `deleted_response_using()` on the provider. Each gets the request, the user and the passkey.
-- A custom passkey model, as `Passkeys::usePasskeyModel()`: implement `PasskeyModel` for your `#[model]`, then use `PasskeyUser<YourModel>` and `PasskeysServiceProvider<User, YourModel>`. Its table, connection, route key and `creating` hook apply.
+- A custom passkey model, as `Passkeys::usePasskeyModel()`: implement `PasskeyModel` for your `#[model]`, then use `PasskeyUser<YourModel>` and `PasskeysServiceProvider<User, YourModel>`. Its table, connection, route key and hooks apply.
 - Authenticator selection, as overriding `GenerateRegistrationOptions::authenticatorSelection()`: `authenticator_selection()` on the provider takes an `AuthenticatorSelection` with the attachment, resident key and user verification. The default is PHP's.
 - `AuthenticatorAttachment`, `ResidentKeyRequirement` and `UserVerificationPolicy` re-exported from `webauthn-rs`.
 
 **Changed**
 - `PasskeyUser`, `PasskeysServiceProvider`, the events, the actions and the handlers take the passkey model as a type parameter, `Passkey` by default. Code that names a handler or action with one type, such as `http::login::<User>`, now names both: `http::login::<User, Passkey>`.
 - `DELETE /user/passkeys/{passkey}` finds the passkey by the model's route key, the `id` for `Passkey`.
+- Verifying a passkey saves the model and deleting one deletes the model, as PHP's `save()` and `delete()`. The model's `updating` and `deleting` hooks run, and `Updated<Passkey>` and `Deleted<Passkey>` now fire. The save runs in a transaction with the row locked, so a replayed assertion still verifies once.
 
 ## [0.3.0] - 2026-12-07
 

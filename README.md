@@ -198,7 +198,7 @@ PasskeysServiceProvider::<User>::new().authenticator_selection(AuthenticatorSele
 
 ### Passkey model
 
-Store passkeys in your own model, as `Passkeys::usePasskeyModel()` does, to add columns, a `creating` hook, another table or connection, or another route key. The model needs the `passkeys` columns, named in `PasskeyModel`, and goes in `PasskeyUser` and the provider:
+Store passkeys in your own model, as `Passkeys::usePasskeyModel()` does, to add columns, hooks, another table or connection, or another route key. The model needs the `passkeys` columns, named in `PasskeyModel`, and goes in `PasskeyUser` and the provider:
 
 ```rust,no_run
 # use laravel::auth::{Authenticatable, RememberToken};
@@ -248,7 +248,7 @@ impl PasskeyUser<TeamPasskey> for User {}
 PasskeysServiceProvider::<User, TeamPasskey>::new();
 ```
 
-The actions, events and closures then carry a `TeamPasskey`, `DELETE /user/passkeys/{passkey}` finds it by its route key, and its `creating` hook runs when a passkey is registered. With another table, add its migration and call `ignore_migrations()`.
+The actions, events and closures then carry a `TeamPasskey`, `DELETE /user/passkeys/{passkey}` finds it by its route key, and its hooks run when a passkey is registered, verified or deleted. With another table, add its migration and call `ignore_migrations()`.
 
 ### More
 
@@ -265,7 +265,6 @@ The actions are public functions in `laravel_passkeys::actions`: `generate_regis
 - The user model's key is an `i64`, as the PHP migration's `foreignIdFor` makes it.
 - Laravel for Rust has one session guard, so there's no `guard` setting.
 - Actions are functions, not container-bound classes. Provider methods replace binding a response contract or an action subclass, and a type parameter replaces `Passkeys::usePasskeyModel()`.
-- A passkey's sign counter and deletion are written by a query, so a custom model's `updating` and `deleting` hooks don't run for them. Listen for `PasskeyVerified` and `PasskeyDeleted` instead.
 - `PASSKEYS_THROTTLE` is a number of requests a minute instead of a middleware string.
 - The app checks the allowed origins when it boots. PHP checks them at the first ceremony.
 - The package refuses a login from a frame on another site, and only redirects a login to a page on one of the allowed origins.
