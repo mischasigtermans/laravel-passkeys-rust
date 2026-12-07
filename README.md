@@ -3,7 +3,7 @@
 [![crates.io](https://img.shields.io/crates/v/laravel-passkeys-rust.svg?style=flat-square)](https://crates.io/crates/laravel-passkeys-rust)
 [![docs.rs](https://img.shields.io/docsrs/laravel-passkeys-rust?style=flat-square)](https://docs.rs/laravel-passkeys-rust)
 
-Laravel Passkeys for Rust is a port of [Laravel Passkeys](https://github.com/laravel/passkeys-server) (`laravel/passkeys` 0.3) to [Laravel for Rust](https://laravel.com/rust). Users register passkeys on their account, log in with them, and confirm sensitive actions with them. It uses the same `passkeys` table, routes, JSON, events and messages as the PHP package, so the official [`@laravel/passkeys`](https://www.npmjs.com/package/@laravel/passkeys) client works unchanged, and a PHP app and a Rust app can share one database.
+Laravel Passkeys for Rust is a port of [Laravel Passkeys](https://github.com/laravel/passkeys-server) (`laravel/passkeys` 0.3) to [Laravel for Rust](https://laravel.com/rust). Users register passkeys on their account, log in with them, and confirm sensitive actions with them. It uses the same `passkeys` table, routes, JSON, events and messages as the PHP package, so the official [`@laravel/passkeys`](https://www.npmjs.com/package/@laravel/passkeys) client works unchanged, and a PHP app and a Rust app on the same database read each other's passkeys.
 
 Read more on [its project page](https://mischa.sigtermans.me/project/laravel-passkeys-rust).
 
@@ -74,7 +74,7 @@ await Passkeys.verify({ remember: true })
 | `POST` | `/user/passkeys` | auth, password confirmation, throttle |
 | `DELETE` | `/user/passkeys/{passkey}` | auth, password confirmation |
 
-`GET /user/passkeys` isn't in the PHP package. It lists the user's passkeys with their authenticator's name and icons, such as `iCloud Keychain`.
+`GET /user/passkeys` isn't in the PHP package. It lists the user's passkeys with their authenticator's name and icons, such as `Apple Passwords`.
 
 The password confirmation is the `RequirePassword` middleware. It reads the `auth.password_confirmed_at` session key, as Laravel's `password.confirm` does, and `POST /passkeys/confirm` sets that key. A JSON request without a recent confirmation gets a `423`; a browser goes to `PASSKEYS_PASSWORD_CONFIRM_URL`.
 
@@ -105,7 +105,7 @@ Each event carries the user, of your model's type, and the passkey:
 
 ## Customization
 
-Refuse a login after the passkey checks out, as `Passkeys::authorizeLoginUsing()`. `Ok(false)` answers "Unable to sign in with this account.":
+Refuse a login after the passkey checks out, as `Passkeys::authorizeLoginUsing()`. `Ok(false)` refuses it with "Unable to sign in with this account.":
 
 ```rust,no_run
 # use laravel::auth::{Authenticatable, RememberToken};
@@ -145,8 +145,8 @@ The actions are public functions in `laravel_passkeys::actions`: `generate_regis
 - Laravel for Rust has one session guard, so there's no `guard` setting.
 - Actions are functions, not container-bound classes. There are no response contracts and no custom passkey model.
 - `PASSKEYS_THROTTLE` is a number of requests a minute instead of a middleware string.
-- The app checks the allowed origins when it boots, not on the first ceremony.
-- A login from a frame on another site is refused, and a login only redirects to a page on one of the allowed origins.
+- The app checks the allowed origins when it boots. PHP checks them at the first ceremony.
+- The package refuses a login from a frame on another site, and only redirects a login to a page on one of the allowed origins.
 
 ## License
 

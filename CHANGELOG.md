@@ -2,7 +2,7 @@
 
 ## [0.3.0] - Unreleased
 
-A port of `laravel/passkeys` 0.3: the same table, routes, JSON, events and messages, so the official `@laravel/passkeys` client works unchanged and PHP and Rust read each other's passkeys.
+The crate is now a port of `laravel/passkeys` 0.3, with its table, routes, JSON, events and messages. The official `@laravel/passkeys` client works unchanged, and PHP and Rust read each other's passkeys.
 
 **Added**
 - Passkey confirmation for sensitive actions: `GET /passkeys/confirm/options` and `POST /passkeys/confirm`.
