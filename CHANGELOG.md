@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.3.0] - Unreleased
+## [0.3.0] - 2026-12-07
 
 The crate is now a port of `laravel/passkeys` 0.3, with its table, routes, JSON, events and messages. The official `@laravel/passkeys` client works unchanged, and PHP and Rust read each other's passkeys.
 
