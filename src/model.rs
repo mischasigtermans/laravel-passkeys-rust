@@ -10,7 +10,8 @@ use serde_json::Value;
 /// The model passkeys are stored as, as `Passkeys::usePasskeyModel()` sets it: [`Passkey`], or
 /// your own `#[model]` with its columns, for hooks, extra columns, another table or connection, or
 /// another route key. Name it in [`PasskeyUser<P>`](crate::PasskeyUser) and
-/// [`PasskeysServiceProvider<U, P>`](crate::PasskeysServiceProvider).
+/// [`PasskeysServiceProvider<U, P>`](crate::PasskeysServiceProvider). The package's migration
+/// only creates the `passkeys` columns, so add a migration for extra ones such as `team_id`.
 ///
 /// ```no_run
 /// use laravel::model::{Column, model};

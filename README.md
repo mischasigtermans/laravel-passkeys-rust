@@ -248,7 +248,11 @@ impl PasskeyUser<TeamPasskey> for User {}
 PasskeysServiceProvider::<User, TeamPasskey>::new();
 ```
 
-The actions, events and closures then carry a `TeamPasskey`, `DELETE /user/passkeys/{passkey}` finds it by its route key, and its hooks run when a passkey is registered, verified or deleted. With another table, add its migration and call `ignore_migrations()`.
+The actions, events and closures then carry a `TeamPasskey`, and its hooks run when a passkey is registered, verified or deleted.
+
+The package's migration only creates the `passkeys` columns. Add a migration of your own for the extra ones, such as `team_id` here. For another table, write its migration and call `ignore_migrations()`.
+
+`DELETE /user/passkeys/{passkey}` finds the passkey by the model's route key. The `id` that `GET /user/passkeys` and the registration response return is the primary key, so with a route key such as `credential_id`, that `id` gives a 404: delete by the route key instead.
 
 ### More
 
