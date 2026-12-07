@@ -7,6 +7,7 @@
 //! let passkey = actions::verify_passkey(&credential, &options, Some(&user)).await?;
 //! ```
 
+use laravel::db::{Values, col};
 use laravel::model::{__delete, __query, CreateBuilder, UpdateBuilder};
 use laravel::time::Timestamp;
 use laravel::validation::InvalidInput;
@@ -227,17 +228,22 @@ pub async fn verify_passkey<U: PasskeyUser<P>, P: PasskeyModel>(
         Some(name) => laravel::db::connection(name)?,
         None => laravel::db::default_connection()?,
     };
-    // A model save, as PHP's, under a lock on the row as it was read, so an assertion replayed at
-    // the same moment, or a passkey removed since, verifies nothing.
+    // A model save, as PHP's, after claiming the row as it was read, so an assertion replayed at
+    // the same moment, or a passkey removed since, verifies nothing. The claim writes before it
+    // reads: on SQLite, a transaction that reads first gets "database is locked" instead of
+    // waiting for the other write.
     let passkey = connection
         .transaction(async |_| {
-            let mut passkey = __query::<P>()
+            let updated_at = P::UPDATED_AT.name();
+            let claimed = __query::<P>()
                 .filter(P::META.key.eq(id))
                 .filter(P::UPDATED_AT.eq(*P::UPDATED_AT.get(&passkey)))
-                .lock_for_update()
-                .first()
-                .await?
-                .ok_or_else(|| invalid(NOT_RECOGNIZED))?;
+                .update_values(Values::new().set(updated_at, col(updated_at)))
+                .await?;
+            if claimed != 1 {
+                return Err(invalid(NOT_RECOGNIZED));
+            }
+            let mut passkey = __query::<P>().find(id).await?.ok_or_else(|| invalid(NOT_RECOGNIZED))?;
             UpdateBuilder::new(&mut passkey)
                 .set(P::CREDENTIAL, credential)
                 .set(P::LAST_USED_AT, Some(laravel::now()))

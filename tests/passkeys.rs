@@ -918,3 +918,63 @@ async fn authenticator_selection_sets_what_a_registration_asks_for() {
     );
     stored.assert_status(200);
 }
+
+/// One answer sent twice at once against a database file, where each request has its own
+/// connection, unlike the test transaction the other tests share. The loser waits for the
+/// winner's write instead of failing with "database is locked".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_answer_sent_twice_at_once_on_a_database_file_never_fails_with_a_500() {
+    let path = std::env::temp_dir().join(format!("passkeys-replay-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_URL", ORIGIN),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", format!("sqlite://{}?mode=rwc", path.display()).as_str()),
+            ("PASSKEYS_USER_HANDLE_SECRET", "handle-secret"),
+            ("PASSKEYS_THROTTLE", "0"),
+        ])
+        .with_auth(|auth, _| {
+            auth.session::<laravel::model::Users<User>>();
+        })
+        .with_providers(|providers| {
+            providers.add(PasskeysServiceProvider::<User>::new());
+        })
+        .create();
+    let (taylor, phone) = app
+        .scope(async || {
+            laravel::db::query!(
+                "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, password TEXT NOT NULL, remember_token TEXT, created_at TEXT, updated_at TEXT)"
+            )
+            .unprepared()
+            .await
+            .unwrap();
+            laravel::db::query!(
+                "CREATE TABLE passkeys (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, name TEXT NOT NULL, credential_id TEXT NOT NULL UNIQUE, credential TEXT NOT NULL, last_used_at TEXT, created_at TEXT, updated_at TEXT)"
+            )
+            .unprepared()
+            .await
+            .unwrap();
+            (user("taylor@example.com").await, Authenticator::new(7))
+        })
+        .await;
+    let handle = register(&app, &taylor, &phone, "iPhone").await;
+
+    for _ in 0..10 {
+        let options = login_options(&app).await;
+        let answer = phone.login(&options.json()["options"], &handle, 0, ORIGIN);
+        let send = || {
+            app.post("/passkeys/login")
+                .header("accept", "application/json")
+                .json(json!({ "credential": answer.clone() }))
+                .with_cookies_from(&options)
+        };
+        let (one, two) = tokio::join!(async { send().await.status() }, async { send().await.status() });
+        let mut statuses = [one.as_u16(), two.as_u16()];
+        statuses.sort_unstable();
+
+        assert!(matches!(statuses, [200, 200 | 422]), "{statuses:?}");
+    }
+    let _ = std::fs::remove_file(&path);
+}

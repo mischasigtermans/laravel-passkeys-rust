@@ -13,7 +13,7 @@ Ports three customizations of `laravel/passkeys` 0.3 that 0.3.0 left out: custom
 **Changed**
 - `PasskeyUser`, `PasskeysServiceProvider`, the events, the actions and the handlers take the passkey model as a type parameter, `Passkey` by default. Code that names a handler or action with one type, such as `http::login::<User>`, now names both: `http::login::<User, Passkey>`.
 - `DELETE /user/passkeys/{passkey}` finds the passkey by the model's route key, the `id` for `Passkey`.
-- Verifying a passkey saves the model and deleting one deletes the model, as PHP's `save()` and `delete()`. The model's `updating` and `deleting` hooks run, and `Updated<Passkey>` and `Deleted<Passkey>` now fire. The save runs in a transaction with the row locked, so a replayed assertion still verifies once.
+- Verifying a passkey saves the model and deleting one deletes the model, as PHP's `save()` and `delete()`. The model's `updating` and `deleting` hooks run, and `Updated<Passkey>` and `Deleted<Passkey>` now fire. The save runs in a transaction that first claims the row as it was read, so on a SQLite database file a second login at the same moment waits instead of failing with a 500.
 
 ## [0.3.0] - 2026-12-07
 
