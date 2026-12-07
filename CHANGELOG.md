@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.3.0] - Unreleased
+
+A port of `laravel/passkeys` 0.3: the same table, routes, JSON, events and messages, so the official `@laravel/passkeys` client works unchanged and PHP and Rust read each other's passkeys.
+
+**Added**
+- Passkey confirmation for sensitive actions: `GET /passkeys/confirm/options` and `POST /passkeys/confirm`.
+- `RequirePassword` on the routes that add and remove passkeys, replaceable with `management_middleware()`.
+- `authorize_login_using()`, `ignore_routes()` and `ignore_migrations()` on the provider.
+- Authenticator names and icons from the AAGUID, as `laravel/passkeys` ships them.
+- Public actions in `laravel_passkeys::actions`.
+- `PasskeyVerified` and `PasskeyDeleted` events.
+
+**Changed**
+- Routes move to PHP's paths: `/passkeys/login/options`, `/passkeys/login`, `/user/passkeys/options`, `/user/passkeys` and `/user/passkeys/{passkey}`.
+- The `passkeys` table has PHP's columns, and `user_id` is the user's `i64` key.
+- `PasskeyUser` has PHP's defaults and needs no methods. The user handle is PHP's HMAC of the table and key.
+- Config moves to PHP's settings: `PASSKEYS_RELYING_PARTY_ID`, `PASSKEYS_ALLOWED_ORIGINS`, `PASSKEYS_USER_HANDLE_SECRET`, `PASSKEYS_TIMEOUT` in milliseconds, `PASSKEYS_THROTTLE`, `PASSKEYS_REDIRECT`, `AUTH_PASSWORD_TIMEOUT` and `PASSKEYS_PASSWORD_CONFIRM_URL`.
+- Challenges live in the session, as in PHP.
+- `PasskeyUsed` is now `PasskeyVerified`, and every event carries the user and the passkey.
+
+**Removed**
+- `/passkeys/passkeys.js`: use `@laravel/passkeys`.
+- `prefix()`, `middleware()` and `without_routes()`: use `ignore_routes()` and `management_middleware()`.
+- Users keyed by strings, UUIDs or ULIDs.
+
+**Upgrading from 0.2:** passkeys from 0.2 don't carry over. Drop the old `passkeys` table and its migration row before you migrate, and ask users to register their passkeys again.
+
 ## [0.2.0] - 2026-12-04
 
 **Changed**

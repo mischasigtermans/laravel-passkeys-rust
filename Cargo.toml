@@ -1,9 +1,9 @@
 [package]
 name = "laravel-passkeys-rust"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
-description = "Laravel Passkeys for Rust: passkey login without passwords or usernames for Laravel for Rust"
+description = "Laravel Passkeys for Rust: a port of laravel/passkeys that shares its table, routes and JavaScript client"
 authors = ["Mischa Sigtermans"]
 license = "MIT"
 repository = "https://github.com/mischasigtermans/laravel-passkeys-rust"
@@ -23,12 +23,14 @@ features = ["laravel/database-sqlite"]
 
 [dependencies]
 base64 = "0.23"
+hmac = "0.13"
 laravel = { package = "laravel-rust", version = "0.2", default-features = false, features = ["database"] }
 serde = { version = "1", features = ["derive"] }
+serde_cbor_2 = "0.13"
 serde_json = "1"
 sha2 = "0.11"
-thiserror = "2"
-webauthn-rs = { version = "0.6.2", default-features = false, features = ["conditional-ui", "danger-allow-state-serialisation"] }
+url = "2"
+webauthn-rs-core = "0.6.2"
 
 [dev-dependencies]
 ciborium = "0.2"

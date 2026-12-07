@@ -1,211 +1,198 @@
-//! Passkey login for [Laravel for Rust](https://laravel.com/rust), without a password or a username.
-//!
-//! Add the provider for your user model, run `migrate`, and include `/passkeys/passkeys.js`:
+//! A port of [Laravel Passkeys](https://github.com/laravel/passkeys-server) to
+//! [Laravel for Rust](https://laravel.com/rust): passkey login, confirmation and management with
+//! the same `passkeys` table, routes, JSON and events as `laravel/passkeys`, so the official
+//! [`@laravel/passkeys`](https://www.npmjs.com/package/@laravel/passkeys) client works unchanged.
 //!
 //! ```no_run
-//! # #[derive(Clone)] pub struct User { pub id: i64, pub email: String }
-//! # impl laravel::auth::Authenticatable for User {
-//! #     type Id = i64;
-//! #     fn auth_id(&self) -> i64 { self.id }
-//! #     fn auth_password(&self) -> Option<&laravel::hash::PasswordHash> { None }
-//! #     fn remember_token(&self) -> Option<&str> { None }
+//! # use laravel::auth::{Authenticatable, RememberToken};
+//! # use laravel::hash::PasswordHash;
+//! # use laravel::model::model;
+//! # use laravel::time::Timestamp;
+//! # #[model]
+//! # #[derive(Authenticatable)]
+//! # pub struct User {
+//! #     pub id: i64,
+//! #     pub email: String,
+//! #     #[serde(skip)]
+//! #     pub password: PasswordHash,
+//! #     #[serde(skip)]
+//! #     pub remember_token: Option<RememberToken>,
+//! #     pub created_at: Timestamp,
+//! #     pub updated_at: Timestamp,
 //! # }
 //! use laravel_passkeys::{PasskeyUser, PasskeysServiceProvider};
 //!
-//! impl PasskeyUser for User {
-//!     fn passkey_name(&self) -> String {
-//!         self.email.clone()
-//!     }
-//!
-//!     async fn find_for_passkey(id: i64) -> laravel::Result<Option<Self>> {
-//!         # let _ = id; Ok(None)
-//!         // User::find(id).await
-//!     }
-//! }
+//! impl PasskeyUser for User {}
 //!
 //! laravel::Application::configure().with_providers(|providers| {
 //!     providers.add(PasskeysServiceProvider::<User>::new());
 //! });
 //! ```
 
-mod ceremony;
+pub mod actions;
+mod events;
+pub mod http;
+mod middleware;
 mod model;
-mod routes;
+mod user;
+mod webauthn;
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
-use std::future::Future;
 use std::marker::PhantomData;
-use std::time::Duration;
+use std::sync::Arc;
 
-use laravel::auth::Authenticatable;
+use laravel::auth::{Authenticate, RedirectIfAuthenticated};
 use laravel::config::{Config, Env, Section};
 use laravel::container::{Container, Registrar};
-use laravel::event::Event;
 use laravel::foundation::ServiceProvider;
 use laravel::http::middleware::Throttle;
-use laravel::http::{IntoMiddleware, MiddlewareGroup};
-use webauthn_rs::prelude::Url;
-use webauthn_rs::{Webauthn, WebauthnBuilder};
+use laravel::http::{MiddlewareGroup, Request};
+use url::Url;
 
-pub use crate::model::Passkey;
-pub use crate::routes::{PasskeyView, destroy, index, login, login_options, register, register_options, script};
+pub use crate::events::{PasskeyDeleted, PasskeyRegistered, PasskeyVerified};
+pub use crate::middleware::RequirePassword;
+pub use crate::model::{Aaguids, Passkey, PasskeyView};
+pub use crate::user::PasskeyUser;
+pub use crate::webauthn::{RegistrationOptions, VerificationOptions};
 
-/// The user model that passkeys belong to.
-pub trait PasskeyUser: Authenticatable {
-    /// The name the passkey is saved under, such as the user's email address.
-    fn passkey_name(&self) -> String;
-
-    /// The name the passkey manager shows. Defaults to [`passkey_name`](Self::passkey_name).
-    fn passkey_display_name(&self) -> String {
-        self.passkey_name()
-    }
-
-    /// Loads the user with this ID, usually `User::find(id).await`.
-    fn find_for_passkey(id: Self::Id) -> impl Future<Output = laravel::Result<Option<Self>>> + Send;
-}
-
-/// The passkeys config, read from `PASSKEYS_*` variables.
+/// The settings of `config/passkeys.php`, with the same defaults.
 #[derive(Clone, Debug, PartialEq, Eq, Section)]
 pub struct PasskeysConfig {
-    /// The domain passkeys belong to, such as `example.com`. `None` uses the host of `APP_URL`.
+    /// The domain passkeys are bound to, such as `example.com`. `None` uses the host of `APP_URL`.
     /// Changing it leaves every existing passkey unusable.
-    #[env("PASSKEYS_RP_ID")]
-    pub rp_id: Option<String>,
-    /// The site name the passkey prompt shows. `None` uses `APP_NAME`.
-    #[env("PASSKEYS_RP_NAME")]
-    pub rp_name: Option<String>,
-    /// The origins allowed to use passkeys. Empty uses `APP_URL`.
-    #[env("PASSKEYS_ORIGINS", separator = ",")]
-    pub origins: Vec<String>,
-    /// Seconds to wait for a passkey, from 30 to 600.
-    #[env("PASSKEYS_TIMEOUT", default = 300)]
+    #[env("PASSKEYS_RELYING_PARTY_ID")]
+    pub relying_party_id: Option<String>,
+    /// The origins allowed to complete WebAuthn ceremonies. Empty uses `APP_URL`.
+    #[env("PASSKEYS_ALLOWED_ORIGINS", separator = ",")]
+    pub allowed_origins: Vec<String>,
+    /// The secret each user's WebAuthn user handle derives from. `None` uses `APP_KEY`. Set it
+    /// before you rotate `APP_KEY`, or existing passkeys stop matching their users.
+    #[env("PASSKEYS_USER_HANDLE_SECRET")]
+    pub user_handle_secret: Option<String>,
+    /// How long a ceremony may take, in milliseconds.
+    #[env("PASSKEYS_TIMEOUT", default = 60_000)]
     pub timeout: u64,
-    /// Where a login without an intended URL goes.
+    /// How many requests a client may make to the routes a minute, as `throttle:6,1`. `0` turns
+    /// the limit off.
+    #[env("PASSKEYS_THROTTLE", default = 6)]
+    pub throttle: u32,
+    /// Where a login goes when the user wasn't on their way to another page.
     #[env("PASSKEYS_REDIRECT", default = "/")]
     pub redirect: String,
+    /// How long a password confirmation lasts, in seconds, as Laravel's `auth.password_timeout`.
+    #[env("AUTH_PASSWORD_TIMEOUT", default = 10_800)]
+    pub password_timeout: u64,
+    /// Where [`RequirePassword`] sends a browser to confirm its password, as Laravel's
+    /// `password.confirm` route.
+    #[env("PASSKEYS_PASSWORD_CONFIRM_URL", default = "/confirm-password")]
+    pub password_confirm_url: String,
 }
 
 impl PasskeysConfig {
-    /// The relying party this config describes, with `APP_URL` and `APP_NAME` filling the gaps.
+    /// The relying party ID: the configured one, or the host of `app_url`.
+    #[must_use]
+    pub fn relying_party_id(&self, app_url: &str) -> String {
+        self.relying_party_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .or_else(|| Url::parse(app_url).ok()?.host_str().map(str::to_owned))
+            .unwrap_or_default()
+    }
+
+    /// The allowed origins, checked: each must be HTTPS or `localhost`, on the relying party's
+    /// domain.
     ///
     /// # Errors
     ///
-    /// Fails when the timeout is outside 30 to 600 seconds, or an origin isn't HTTPS or
-    /// `http://localhost`, or isn't on the domain.
-    pub fn webauthn(&self, app_url: &str, app_name: &str) -> Result<Webauthn, Error> {
-        if !(30..=600).contains(&self.timeout) {
-            return Err(Error::InvalidConfig(
-                "PASSKEYS_TIMEOUT must be 30 to 600 seconds".into(),
+    /// Fails when the timeout is zero, an origin isn't a URL, isn't HTTPS or `localhost`, or isn't
+    /// on the domain.
+    pub fn origins(&self, app_url: &str) -> Result<Vec<Url>, laravel::Error> {
+        if self.timeout == 0 {
+            return Err(misconfigured("Passkey timeout must be a positive integer."));
+        }
+
+        let configured: Vec<&str> = self
+            .allowed_origins
+            .iter()
+            .map(|origin| origin.trim())
+            .filter(|origin| !origin.is_empty())
+            .collect();
+        let origins = if configured.is_empty() {
+            vec![app_url]
+        } else {
+            configured
+        };
+        let rp_id = self.relying_party_id(app_url);
+        if rp_id.is_empty() {
+            return Err(misconfigured(
+                "APP_URL has no host to use as the passkey relying party ID.",
             ));
         }
 
-        let origins = self.origins(app_url)?;
-        let rp_id = match &self.rp_id {
-            Some(rp_id) => rp_id.trim(),
-            None => origins[0]
-                .host_str()
-                .ok_or_else(|| Error::InvalidConfig("APP_URL has no host to use as PASSKEYS_RP_ID".into()))?,
-        };
-
-        for origin in &origins {
-            let local = origin
-                .host_str()
-                .is_some_and(|host| host == "localhost" || host.ends_with(".localhost"));
-            if !(origin.scheme() == "https" || origin.scheme() == "http" && local) {
-                return Err(Error::InvalidConfig(format!(
-                    "`{origin}` must be HTTPS or localhost: browsers only offer passkeys there"
-                )));
-            }
-            let on_domain = origin
-                .domain()
-                .is_some_and(|host| host == rp_id || host.strip_suffix(rp_id).is_some_and(|rest| rest.ends_with('.')));
-            if !on_domain {
-                return Err(Error::InvalidConfig(format!(
-                    "`{origin}` isn't on the domain `{rp_id}`"
-                )));
-            }
-        }
-
-        let rp_name = self.rp_name.as_deref().unwrap_or(app_name);
-        let mut builder = WebauthnBuilder::new(rp_id, &origins[0])
-            .map_err(|_| Error::InvalidConfig(format!("`{}` isn't on the domain `{rp_id}`", origins[0])))?
-            .rp_name(if rp_name.is_empty() { rp_id } else { rp_name })
-            .timeout(Duration::from_secs(self.timeout));
-        for origin in &origins[1..] {
-            builder = builder.append_allowed_origin(origin);
-        }
-
-        builder
-            .build()
-            .map_err(|_| Error::InvalidConfig(format!("the domain `{rp_id}` isn't valid")))
-    }
-
-    fn origins(&self, app_url: &str) -> Result<Vec<Url>, Error> {
-        let origins = if self.origins.is_empty() {
-            &vec![app_url.to_string()]
-        } else {
-            &self.origins
-        };
-
         origins
-            .iter()
+            .into_iter()
             .map(|origin| {
-                Url::parse(origin.trim()).map_err(|_| Error::InvalidConfig(format!("`{origin}` isn't a URL")))
+                let url = Url::parse(origin).map_err(|_| misconfigured(format!("`{origin}` isn't a URL.")))?;
+                let local = url
+                    .host_str()
+                    .is_some_and(|host| host == "localhost" || host.ends_with(".localhost"));
+                if !(url.scheme() == "https" || url.scheme() == "http" && local) {
+                    return Err(misconfigured(format!(
+                        "`{origin}` must be HTTPS or localhost: browsers only offer passkeys there."
+                    )));
+                }
+                let on_domain = url.domain().is_some_and(|host| {
+                    host == rp_id
+                        || host
+                            .strip_suffix(rp_id.as_str())
+                            .is_some_and(|rest| rest.ends_with('.'))
+                });
+                if !on_domain {
+                    return Err(misconfigured(format!("`{origin}` isn't on the domain `{rp_id}`.")));
+                }
+                Ok(url)
             })
             .collect()
     }
 }
 
-/// Why passkeys can't start.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum Error {
-    /// The config can't make passkeys work, with the reason.
-    #[error("the passkeys config is invalid: {0}")]
-    InvalidConfig(String),
+fn misconfigured(message: impl Into<String>) -> laravel::Error {
+    laravel::Error::new(
+        laravel::http::StatusCode::INTERNAL_SERVER_ERROR,
+        std::io::Error::other(message.into()),
+    )
 }
 
-/// Dispatched after a user adds a passkey.
-#[derive(Clone, Debug, Event)]
-pub struct PasskeyRegistered {
-    /// The new passkey's row ID.
-    pub passkey_id: i64,
-    /// The user's ID, as the `passkeys` table stores it.
-    pub user_id: String,
+pub(crate) fn config() -> PasskeysConfig {
+    laravel::config().section::<PasskeysConfig>().clone()
 }
 
-/// Dispatched after a passkey logs a user in.
-#[derive(Clone, Debug, Event)]
-pub struct PasskeyUsed {
-    /// The passkey's row ID.
-    pub passkey_id: i64,
-    /// The user's ID, as the `passkeys` table stores it.
-    pub user_id: String,
-}
+type AuthorizeLoginFn<U> = dyn Fn(&Request, &U, &Passkey) -> laravel::Result<bool> + Send + Sync;
 
-/// Registers the passkeys routes, migration and config for the user model `U`.
+pub(crate) struct AuthorizeLogin<U>(Option<Arc<AuthorizeLoginFn<U>>>);
+
+/// Registers the `passkeys` table, the routes and the config for the user model `U`.
 ///
-/// The routes go under `/passkeys`, or the [`prefix`](Self::prefix) you give:
-///
-/// | Route | Who | What |
+/// | Method | Path | Middleware |
 /// | --- | --- | --- |
-/// | `GET /passkeys/passkeys.js` | anyone | the browser script |
-/// | `POST /passkeys/login/options` | anyone | a login challenge |
-/// | `POST /passkeys/login` | anyone | logs in with a passkey |
-/// | `POST /passkeys/register/options` | users | a challenge for a new passkey |
-/// | `POST /passkeys` | users | saves a new passkey |
-/// | `GET /passkeys` | users | the user's passkeys |
-/// | `DELETE /passkeys/{passkey}` | users | removes one of the user's passkeys |
-///
-/// The routes for users only need a logged-in session. Require a recent password confirmation with
-/// [`middleware`](Self::middleware).
+/// | `GET` | `/passkeys/login/options` | guest, throttle |
+/// | `POST` | `/passkeys/login` | guest, throttle |
+/// | `GET` | `/passkeys/confirm/options` | auth, throttle |
+/// | `POST` | `/passkeys/confirm` | auth, throttle |
+/// | `GET` | `/user/passkeys` | auth |
+/// | `GET` | `/user/passkeys/options` | auth, password confirmation, throttle |
+/// | `POST` | `/user/passkeys` | auth, password confirmation, throttle |
+/// | `DELETE` | `/user/passkeys/{passkey}` | auth, password confirmation |
 pub struct PasskeysServiceProvider<U> {
-    prefix: String,
-    middleware: MiddlewareGroup,
+    management_middleware: MiddlewareGroup,
     routes: bool,
+    migrations: bool,
+    authorize_login: Option<Arc<AuthorizeLoginFn<U>>>,
     user: PhantomData<fn() -> U>,
 }
 
@@ -213,8 +200,9 @@ impl<U> std::fmt::Debug for PasskeysServiceProvider<U> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("PasskeysServiceProvider")
-            .field("prefix", &self.prefix)
             .field("routes", &self.routes)
+            .field("migrations", &self.migrations)
+            .field("authorize_login", &self.authorize_login.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -222,40 +210,54 @@ impl<U> std::fmt::Debug for PasskeysServiceProvider<U> {
 impl<U> Default for PasskeysServiceProvider<U> {
     fn default() -> Self {
         Self {
-            prefix: "/passkeys".into(),
-            middleware: MiddlewareGroup::new(),
+            management_middleware: MiddlewareGroup::new().with(RequirePassword),
             routes: true,
+            migrations: true,
+            authorize_login: None,
             user: PhantomData,
         }
     }
 }
 
 impl<U> PasskeysServiceProvider<U> {
-    /// The provider, with the routes under `/passkeys`.
+    /// The provider, with every route and the migration.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Puts the routes under another path, such as `/auth/passkeys`.
+    /// Replaces the middleware of the routes that add and remove passkeys, [`RequirePassword`] by
+    /// default, as `passkeys.management_middleware`. An empty group removes it.
     #[must_use]
-    pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.prefix = format!("/{}", prefix.into().trim_matches('/'));
+    pub fn management_middleware(mut self, middleware: MiddlewareGroup) -> Self {
+        self.management_middleware = middleware;
         self
     }
 
-    /// Runs `middleware` before the routes that add, list and remove a user's passkeys, such as a
-    /// password confirmation, so a stolen session can't add a passkey of its own.
+    /// Registers no routes, so you can mount the handlers in [`http`] yourself, as
+    /// `Passkeys::ignoreRoutes()`.
     #[must_use]
-    pub fn middleware(mut self, middleware: impl IntoMiddleware) -> Self {
-        self.middleware = self.middleware.with(middleware);
-        self
-    }
-
-    /// Registers only the table and the config, for an application that mounts the handlers itself.
-    #[must_use]
-    pub fn without_routes(mut self) -> Self {
+    pub fn ignore_routes(mut self) -> Self {
         self.routes = false;
+        self
+    }
+
+    /// Skips the migration, for an application that creates the `passkeys` table itself.
+    #[must_use]
+    pub fn ignore_migrations(mut self) -> Self {
+        self.migrations = false;
+        self
+    }
+
+    /// Decides whether a user whose passkey checked out may log in, as
+    /// `Passkeys::authorizeLoginUsing()`. `Ok(false)` refuses the login with "Unable to sign in
+    /// with this account."
+    #[must_use]
+    pub fn authorize_login_using(
+        mut self,
+        authorize: impl Fn(&Request, &U, &Passkey) -> laravel::Result<bool> + Send + Sync + 'static,
+    ) -> Self {
+        self.authorize_login = Some(Arc::new(authorize));
         self
     }
 }
@@ -268,62 +270,60 @@ impl<U: PasskeyUser> ServiceProvider for PasskeysServiceProvider<U> {
     }
 
     fn register(&self, app: &mut Registrar) {
-        app.migrations().add(migrations());
+        app.instance(AuthorizeLogin(self.authorize_login.clone()));
+
+        if self.migrations {
+            app.migrations().add(migrations());
+        }
 
         if !self.routes {
             return;
         }
 
-        // Outside the `web` group, so the script sets no cookies and shared caches may keep it.
-        let prefix = self.prefix.clone();
-        app.routing().routes(move |route| {
-            route.prefix(&prefix).group(|route| {
-                route.get("/passkeys.js", script);
-            });
-        });
-
-        let prefix = self.prefix.clone();
-        let middleware = self.middleware.clone();
+        let max = app.config().section::<PasskeysConfig>().throttle;
+        let throttle = if max == 0 {
+            MiddlewareGroup::new()
+        } else {
+            MiddlewareGroup::new().with(Throttle::per_minute(max).bucket("passkeys"))
+        };
+        let management = self.management_middleware.clone();
         app.routing().web(move |route| {
-            route.prefix(&prefix).group(|route| {
+            route
+                .get("/passkeys/login/options", http::login_options::<U>)
+                .middleware(RedirectIfAuthenticated)
+                .middleware(throttle.clone());
+            route
+                .post("/passkeys/login", http::login::<U>)
+                .middleware(RedirectIfAuthenticated)
+                .middleware(throttle.clone());
+
+            route.middleware(Authenticate).group(|route| {
                 route
-                    .post("/login/options", login_options)
-                    .middleware(Throttle::per_minute(30).bucket("passkeys.login-options"));
+                    .get("/passkeys/confirm/options", http::confirm_options::<U>)
+                    .middleware(throttle.clone());
                 route
-                    .post("/login", login::<U>)
-                    .middleware(Throttle::per_minute(30).bucket("passkeys.login"));
-                route.middleware(middleware).group(|route| {
-                    route
-                        .post("/register/options", register_options::<U>)
-                        .middleware(Throttle::per_minute(30).bucket("passkeys.register"));
-                    route.post("/", register::<U>);
-                    route.get("/", index::<U>);
-                    route.delete("/{passkey}", destroy::<U>);
-                });
+                    .post("/passkeys/confirm", http::confirm::<U>)
+                    .middleware(throttle.clone());
+                route.get("/user/passkeys", http::index::<U>);
+                route
+                    .get("/user/passkeys/options", http::registration_options::<U>)
+                    .middleware(management.clone())
+                    .middleware(throttle.clone());
+                route
+                    .post("/user/passkeys", http::store::<U>)
+                    .middleware(management.clone())
+                    .middleware(throttle.clone());
+                route
+                    .delete("/user/passkeys/{passkey}", http::destroy::<U>)
+                    .middleware(management.clone());
             });
         });
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
         let config = app.config();
-        config
-            .section::<PasskeysConfig>()
-            .webauthn(&config.app.url, &config.app.name)?;
+        config.section::<PasskeysConfig>().origins(&config.app.url)?;
 
         Ok(())
     }
-}
-
-pub(crate) fn config() -> PasskeysConfig {
-    laravel::config().section::<PasskeysConfig>().clone()
-}
-
-pub(crate) fn webauthn() -> laravel::Result<Webauthn> {
-    let app = &laravel::config().app;
-
-    Ok(config().webauthn(&app.url, &app.name)?)
-}
-
-pub(crate) fn origins() -> Vec<Url> {
-    config().origins(&laravel::config().app.url).unwrap_or_default()
 }
