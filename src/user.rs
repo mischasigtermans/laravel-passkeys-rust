@@ -3,21 +3,24 @@ use std::future::Future;
 use hmac::{Hmac, KeyInit, Mac};
 use laravel::auth::Authenticatable;
 use laravel::db::Value;
-use laravel::model::Model;
+use laravel::model::{__query, Model};
 use sha2::Sha256;
 
-use crate::Passkey;
+use crate::{Passkey, PasskeyModel};
 
 /// The user model passkeys belong to: PHP's `PasskeyUser` contract with its
 /// `PasskeyAuthenticatable` trait. Every method has PHP's default, so the impl is usually empty.
-pub trait PasskeyUser: Model<Key = i64> + Authenticatable<Id = i64> + Clone {
+///
+/// `P` is the model the user's passkeys are stored as, [`Passkey`] unless you
+/// [use your own](PasskeyModel).
+pub trait PasskeyUser<P: PasskeyModel = Passkey>: Model<Key = i64> + Authenticatable<Id = i64> + Clone {
     /// The user's passkeys, oldest first.
-    fn passkeys(&self) -> impl Future<Output = laravel::Result<Vec<Passkey>>> + Send {
+    fn passkeys(&self) -> impl Future<Output = laravel::Result<Vec<P>>> + Send {
         let id = self.auth_id();
         async move {
-            Passkey::query()
-                .filter(Passkey::user_id.eq(id))
-                .order_by(Passkey::id)
+            __query::<P>()
+                .filter(P::USER_ID.eq(id))
+                .order_by(P::META.key)
                 .get()
                 .await
         }
@@ -26,7 +29,7 @@ pub trait PasskeyUser: Model<Key = i64> + Authenticatable<Id = i64> + Clone {
     /// Whether the user has a passkey.
     fn has_passkeys_enabled(&self) -> impl Future<Output = laravel::Result<bool>> + Send {
         let id = self.auth_id();
-        async move { Passkey::query().filter(Passkey::user_id.eq(id)).exists().await }
+        async move { __query::<P>().filter(P::USER_ID.eq(id)).exists().await }
     }
 
     /// The stable WebAuthn user handle: an HMAC of the table and key with the user handle secret,

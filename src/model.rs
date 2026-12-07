@@ -1,10 +1,72 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use laravel::model::model;
+use laravel::model::{Column, Model, model};
+use laravel::routing::RouteModel;
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// The model passkeys are stored as, as `Passkeys::usePasskeyModel()` sets it: [`Passkey`], or
+/// your own `#[model]` with its columns, for hooks, extra columns, another table or connection, or
+/// another route key. Name it in [`PasskeyUser<P>`](crate::PasskeyUser) and
+/// [`PasskeysServiceProvider<U, P>`](crate::PasskeysServiceProvider).
+///
+/// ```no_run
+/// use laravel::model::{Column, model};
+/// use laravel::time::Timestamp;
+/// use laravel_passkeys::PasskeyModel;
+///
+/// #[model(table = "passkeys")]
+/// pub struct TeamPasskey {
+///     pub id: i64,
+///     pub user_id: i64,
+///     pub team_id: Option<i64>,
+///     pub name: String,
+///     pub credential_id: String,
+///     #[serde(skip)]
+///     pub credential: serde_json::Value,
+///     pub last_used_at: Option<Timestamp>,
+///     pub created_at: Timestamp,
+///     pub updated_at: Timestamp,
+/// }
+///
+/// impl PasskeyModel for TeamPasskey {
+///     const USER_ID: Column<Self, i64> = Self::user_id;
+///     const NAME: Column<Self, String> = Self::name;
+///     const CREDENTIAL_ID: Column<Self, String> = Self::credential_id;
+///     const CREDENTIAL: Column<Self, serde_json::Value> = Self::credential;
+///     const LAST_USED_AT: Column<Self, Option<Timestamp>> = Self::last_used_at;
+///     const CREATED_AT: Column<Self, Timestamp> = Self::created_at;
+///     const UPDATED_AT: Column<Self, Timestamp> = Self::updated_at;
+/// }
+/// ```
+pub trait PasskeyModel: Model<Key = i64> + RouteModel {
+    /// The owner's key.
+    const USER_ID: Column<Self, i64>;
+    /// The name the user gave it.
+    const NAME: Column<Self, String>;
+    /// The credential ID, base64url without padding.
+    const CREDENTIAL_ID: Column<Self, String>;
+    /// The WebAuthn credential record, in PHP's JSON form.
+    const CREDENTIAL: Column<Self, Value>;
+    /// When it last verified.
+    const LAST_USED_AT: Column<Self, Option<Timestamp>>;
+    /// When it was registered.
+    const CREATED_AT: Column<Self, Timestamp>;
+    /// When it last changed.
+    const UPDATED_AT: Column<Self, Timestamp>;
+}
+
+impl PasskeyModel for Passkey {
+    const USER_ID: Column<Self, i64> = Self::user_id;
+    const NAME: Column<Self, String> = Self::name;
+    const CREDENTIAL_ID: Column<Self, String> = Self::credential_id;
+    const CREDENTIAL: Column<Self, Value> = Self::credential;
+    const LAST_USED_AT: Column<Self, Option<Timestamp>> = Self::last_used_at;
+    const CREATED_AT: Column<Self, Timestamp> = Self::created_at;
+    const UPDATED_AT: Column<Self, Timestamp> = Self::updated_at;
+}
 
 /// A passkey a user registered: a row of PHP's `passkeys` table. The private key never leaves the
 /// user's device.
@@ -49,11 +111,15 @@ impl Passkey {
     }
 
     fn aaguid(&self) -> Option<&str> {
-        self.credential
-            .get("aaguid")
-            .and_then(Value::as_str)
-            .filter(|aaguid| *aaguid != Aaguids::UNKNOWN)
+        aaguid(&self.credential)
     }
+}
+
+fn aaguid(credential: &Value) -> Option<&str> {
+    credential
+        .get("aaguid")
+        .and_then(Value::as_str)
+        .filter(|aaguid| *aaguid != Aaguids::UNKNOWN)
 }
 
 /// A passkey as `GET /user/passkeys` lists it.
@@ -75,16 +141,17 @@ pub struct PasskeyView {
     pub created_at: Timestamp,
 }
 
-impl From<&Passkey> for PasskeyView {
-    fn from(passkey: &Passkey) -> Self {
+impl<P: PasskeyModel> From<&P> for PasskeyView {
+    fn from(passkey: &P) -> Self {
+        let aaguid = aaguid(P::CREDENTIAL.get(passkey));
         Self {
-            id: passkey.id,
-            name: passkey.name.clone(),
-            authenticator: passkey.authenticator(),
-            authenticator_icon_light: passkey.authenticator_icon_light(),
-            authenticator_icon_dark: passkey.authenticator_icon_dark(),
-            last_used_at: passkey.last_used_at,
-            created_at: passkey.created_at,
+            id: *P::META.key.get(passkey),
+            name: P::NAME.get(passkey).clone(),
+            authenticator: aaguid.and_then(Aaguids::label_for),
+            authenticator_icon_light: aaguid.and_then(|aaguid| Aaguids::icon_for(aaguid, Theme::Light)),
+            authenticator_icon_dark: aaguid.and_then(|aaguid| Aaguids::icon_for(aaguid, Theme::Dark)),
+            last_used_at: *P::LAST_USED_AT.get(passkey),
+            created_at: *P::CREATED_AT.get(passkey),
         }
     }
 }

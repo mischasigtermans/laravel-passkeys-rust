@@ -1,16 +1,17 @@
 //! The route handlers, as `laravel/passkeys`' controllers. Mount them yourself after
-//! [`ignore_routes`](crate::PasskeysServiceProvider::ignore_routes).
+//! [`ignore_routes`](crate::PasskeysServiceProvider::ignore_routes), as `http::login::<User, Passkey>`.
+//! The provider's response closures, such as
+//! [`login_response_using`](crate::PasskeysServiceProvider::login_response_using), apply to them.
 
 use laravel::auth::{Auth, Authenticated};
 use laravel::http::{IntoResponse, Json, Redirect, Request, Response};
-use laravel::routing::Params;
 use laravel::validation::InvalidInput;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use webauthn_rs_core::proto::{PublicKeyCredential, RegisterPublicKeyCredential};
 
 use crate::actions::{self, UNABLE_TO_REGISTER, UNABLE_TO_VERIFY, invalid};
-use crate::{AuthorizeLogin, Passkey, PasskeyUser, PasskeyView, RegistrationOptions, VerificationOptions};
+use crate::{Customizations, PasskeyModel, PasskeyUser, PasskeyView, RegistrationOptions, VerificationOptions};
 
 const REGISTRATION_OPTIONS: &str = "passkey.registration_options";
 const VERIFICATION_OPTIONS: &str = "passkey.verification_options";
@@ -20,8 +21,8 @@ const VERIFICATION_OPTIONS: &str = "passkey.verification_options";
 /// # Errors
 ///
 /// Fails when the config is invalid.
-pub async fn login_options<U: PasskeyUser>(request: Request) -> laravel::Result<Json<Value>> {
-    let options = actions::generate_verification_options::<U>(None).await?;
+pub async fn login_options<U: PasskeyUser<P>, P: PasskeyModel>(request: Request) -> laravel::Result<Json<Value>> {
+    let options = actions::generate_verification_options::<U, P>(None).await?;
     request.session()?.put(VERIFICATION_OPTIONS, options.to_json()?);
 
     Ok(Json(json!({ "options": options.to_browser() })))
@@ -32,15 +33,18 @@ pub async fn login_options<U: PasskeyUser>(request: Request) -> laravel::Result<
 /// # Errors
 ///
 /// Fails with a validation error on `credential` when the passkey doesn't log anyone in.
-pub async fn login<U: PasskeyUser>(auth: Auth<U>, mut request: Request) -> laravel::Result<Response> {
+pub async fn login<U: PasskeyUser<P>, P: PasskeyModel>(
+    auth: Auth<U>,
+    mut request: Request,
+) -> laravel::Result<Response> {
     let input = input(&mut request, false).await?;
     let remember = remember(&input).unwrap_or_default();
     let credential: PublicKeyCredential = credential::<_, RegisterPublicKeyCredential>(&input, UNABLE_TO_VERIFY)?;
     let options = verification_options(&request)?;
 
-    let (passkey, user) = actions::verify_passkey::<U>(&credential, &options, None).await?;
-    let authorize = laravel::resolve::<AuthorizeLogin<U>>().await?;
-    if let Some(authorize) = &authorize.0
+    let (passkey, user) = actions::verify_passkey::<U, P>(&credential, &options, None).await?;
+    let customizations = laravel::resolve::<Customizations<U, P>>().await?;
+    if let Some(authorize) = &customizations.authorize_login
         && !authorize(&request, &user, &passkey)?
     {
         return Err(invalid("Unable to sign in with this account."));
@@ -48,7 +52,10 @@ pub async fn login<U: PasskeyUser>(auth: Auth<U>, mut request: Request) -> larav
 
     auth.login(&user).remember(remember).await?;
 
-    redirect(&request, &crate::config().redirect)
+    match &customizations.login_response {
+        Some(respond) => respond(&request, &user, &passkey),
+        None => redirect(&request, &crate::config().redirect),
+    }
 }
 
 /// `GET /passkeys/confirm/options`: options only the user's passkeys can answer.
@@ -56,7 +63,7 @@ pub async fn login<U: PasskeyUser>(auth: Auth<U>, mut request: Request) -> larav
 /// # Errors
 ///
 /// Fails when the config is invalid or the database does.
-pub async fn confirm_options<U: PasskeyUser>(
+pub async fn confirm_options<U: PasskeyUser<P>, P: PasskeyModel>(
     Authenticated(user): Authenticated<U>,
     request: Request,
 ) -> laravel::Result<Json<Value>> {
@@ -73,7 +80,7 @@ pub async fn confirm_options<U: PasskeyUser>(
 ///
 /// Fails with a validation error on `credential` when the passkey isn't the user's or doesn't
 /// check out.
-pub async fn confirm<U: PasskeyUser>(
+pub async fn confirm<U: PasskeyUser<P>, P: PasskeyModel>(
     Authenticated(user): Authenticated<U>,
     mut request: Request,
 ) -> laravel::Result<Response> {
@@ -81,12 +88,15 @@ pub async fn confirm<U: PasskeyUser>(
     let credential: PublicKeyCredential = credential::<_, RegisterPublicKeyCredential>(&input, UNABLE_TO_VERIFY)?;
     let options = verification_options(&request)?;
 
-    actions::verify_passkey(&credential, &options, Some(&user)).await?;
+    let (passkey, _) = actions::verify_passkey::<U, P>(&credential, &options, Some(&user)).await?;
     request
         .session()?
         .put("auth.password_confirmed_at", laravel::now().timestamp().as_second());
 
-    redirect(&request, "/")
+    match &laravel::resolve::<Customizations<U, P>>().await?.confirmation_response {
+        Some(respond) => respond(&request, &user, &passkey),
+        None => redirect(&request, "/"),
+    }
 }
 
 /// `GET /user/passkeys`: the user's passkeys, oldest first.
@@ -94,7 +104,9 @@ pub async fn confirm<U: PasskeyUser>(
 /// # Errors
 ///
 /// Fails when the database does.
-pub async fn index<U: PasskeyUser>(Authenticated(user): Authenticated<U>) -> laravel::Result<Json<Vec<PasskeyView>>> {
+pub async fn index<U: PasskeyUser<P>, P: PasskeyModel>(
+    Authenticated(user): Authenticated<U>,
+) -> laravel::Result<Json<Vec<PasskeyView>>> {
     Ok(Json(user.passkeys().await?.iter().map(PasskeyView::from).collect()))
 }
 
@@ -103,7 +115,7 @@ pub async fn index<U: PasskeyUser>(Authenticated(user): Authenticated<U>) -> lar
 /// # Errors
 ///
 /// Fails when the config is invalid or the database does.
-pub async fn registration_options<U: PasskeyUser>(
+pub async fn registration_options<U: PasskeyUser<P>, P: PasskeyModel>(
     Authenticated(user): Authenticated<U>,
     request: Request,
 ) -> laravel::Result<Json<Value>> {
@@ -118,7 +130,7 @@ pub async fn registration_options<U: PasskeyUser>(
 /// # Errors
 ///
 /// Fails with a validation error when the name is missing or the credential doesn't check out.
-pub async fn store<U: PasskeyUser>(
+pub async fn store<U: PasskeyUser<P>, P: PasskeyModel>(
     Authenticated(user): Authenticated<U>,
     mut request: Request,
 ) -> laravel::Result<Response> {
@@ -131,7 +143,11 @@ pub async fn store<U: PasskeyUser>(
         .and_then(|json| RegistrationOptions::from_json(&json).ok())
         .ok_or_else(|| invalid("Passkey registration session expired. Please try again."))?;
 
-    let passkey = actions::store_passkey(&user, &name, &credential, &options).await?;
+    let passkey = actions::store_passkey::<U, P>(&user, &name, &credential, &options).await?;
+
+    if let Some(respond) = &laravel::resolve::<Customizations<U, P>>().await?.registration_response {
+        return respond(&request, &user, &passkey);
+    }
 
     if !request.wants_json() {
         return Ok(Redirect::back().with("status", "passkey-registered").into_response());
@@ -139,28 +155,30 @@ pub async fn store<U: PasskeyUser>(
 
     Ok(Json(json!({
         "status": "passkey-registered",
-        "id": passkey.id.to_string(),
-        "name": passkey.name,
+        "id": P::META.key.get(&passkey).to_string(),
+        "name": P::NAME.get(&passkey),
     }))
     .into_response())
 }
 
-/// `DELETE /user/passkeys/{passkey}`: deletes one of the user's passkeys.
+/// `DELETE /user/passkeys/{passkey}`: deletes one of the user's passkeys, found by the passkey
+/// model's route key.
 ///
 /// # Errors
 ///
 /// Fails with a 404 when there's no such passkey and a 403 when it isn't the user's.
-pub async fn destroy<U: PasskeyUser>(
+pub async fn destroy<U: PasskeyUser<P>, P: PasskeyModel>(
     Authenticated(user): Authenticated<U>,
-    Params(id): Params<i64>,
     request: Request,
 ) -> laravel::Result<Response> {
-    let passkey = Passkey::find(id)
-        .await?
-        .ok_or_else(|| laravel::abort_with(404, "Not Found"))?;
-    laravel::abort_if(passkey.user_id != user.auth_id(), 403)?;
+    let passkey = request.model::<P>("passkey").await?;
+    laravel::abort_if(*P::USER_ID.get(&passkey) != user.auth_id(), 403)?;
 
-    actions::delete_passkey(&user, passkey).await?;
+    actions::delete_passkey(&user, passkey.clone()).await?;
+
+    if let Some(respond) = &laravel::resolve::<Customizations<U, P>>().await?.deleted_response {
+        return respond(&request, &user, &passkey);
+    }
 
     if !request.wants_json() {
         return Ok(Redirect::back().with("status", "passkey-deleted").into_response());

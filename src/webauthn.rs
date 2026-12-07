@@ -6,11 +6,40 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use webauthn_rs_core::WebauthnCore;
 use webauthn_rs_core::proto::{
-    AttestationFormat, AuthenticationState, COSEKey, Credential, ParsedAttestation, RegisteredExtensions,
-    RegistrationState, UserVerificationPolicy,
+    AttestationFormat, AuthenticationState, AuthenticatorAttachment, COSEKey, Credential, ParsedAttestation,
+    RegisteredExtensions, RegistrationState, ResidentKeyRequirement, UserVerificationPolicy,
 };
 
 use crate::PasskeysConfig;
+
+/// The authenticators a registration asks for, as `GenerateRegistrationOptions::authenticatorSelection()`.
+/// Set it with [`authenticator_selection`](crate::PasskeysServiceProvider::authenticator_selection).
+///
+/// The default is PHP's: any authenticator, a discoverable credential so users log in without a
+/// username, and user verification (a biometric or PIN) rather than a tap. A passkey registered
+/// with `resident_key` other than `Required` may not be discoverable, so it can confirm a signed-in
+/// user but may not log in from `/passkeys/login`. Logins and confirmations always require user
+/// verification, as in PHP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthenticatorSelection {
+    /// Only built-in authenticators such as Touch ID and Windows Hello (`Platform`), or only
+    /// external ones such as security keys (`CrossPlatform`). `None` allows any.
+    pub authenticator_attachment: Option<AuthenticatorAttachment>,
+    /// Whether the authenticator must store a discoverable credential.
+    pub resident_key: ResidentKeyRequirement,
+    /// Whether the authenticator must verify the user when registering.
+    pub user_verification: UserVerificationPolicy,
+}
+
+impl Default for AuthenticatorSelection {
+    fn default() -> Self {
+        Self {
+            authenticator_attachment: None,
+            resident_key: ResidentKeyRequirement::Required,
+            user_verification: UserVerificationPolicy::Required,
+        }
+    }
+}
 
 /// The options of a registration ceremony, as `PublicKeyCredentialCreationOptions`: what the
 /// browser gets, and what checking its answer needs.

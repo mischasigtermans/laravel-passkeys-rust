@@ -7,16 +7,18 @@
 //! let passkey = actions::verify_passkey(&credential, &options, Some(&user)).await?;
 //! ```
 
-use laravel::model::create;
+use laravel::db::Values;
+use laravel::model::{__query, CreateBuilder};
+use laravel::time::Timestamp;
 use laravel::validation::InvalidInput;
 use serde_json::{Value, json};
 use webauthn_rs_core::proto::{
-    AttestationConveyancePreference, AuthenticatorAttachment, COSEAlgorithm, PublicKeyCredential,
-    RegisterPublicKeyCredential, UserVerificationPolicy,
+    AttestationConveyancePreference, COSEAlgorithm, PublicKeyCredential, RegisterPublicKeyCredential,
+    ResidentKeyRequirement, UserVerificationPolicy,
 };
 
 use crate::webauthn::{self, CredentialRecord, RegistrationOptions, VerificationOptions, encode};
-use crate::{Passkey, PasskeyDeleted, PasskeyRegistered, PasskeyUser, PasskeyVerified};
+use crate::{AuthenticatorSelection, PasskeyDeleted, PasskeyModel, PasskeyRegistered, PasskeyUser, PasskeyVerified};
 
 pub(crate) const NOT_RECOGNIZED: &str = "Passkey not recognized. It may have been removed from your account.";
 pub(crate) const UNABLE_TO_REGISTER: &str = "Unable to register passkey. Please try again.";
@@ -27,21 +29,24 @@ pub(crate) fn invalid(message: &str) -> laravel::Error {
     InvalidInput::new().with("credential", message).into()
 }
 
-/// The options for the user to register a passkey, as `GenerateRegistrationOptions`: a
-/// discoverable credential, user verification required, any authenticator, ES256 or RS256, no
-/// attestation, and the user's passkeys excluded.
+/// The options for the user to register a passkey, as `GenerateRegistrationOptions`: the
+/// provider's [`AuthenticatorSelection`] (by default a discoverable credential, user verification
+/// required, any authenticator), ES256 or RS256, no attestation, and the user's passkeys excluded.
 ///
 /// # Errors
 ///
 /// Fails when the config is invalid or the database does.
-pub async fn generate_registration_options<U: PasskeyUser>(user: &U) -> laravel::Result<RegistrationOptions> {
+pub async fn generate_registration_options<U: PasskeyUser<P>, P: PasskeyModel>(
+    user: &U,
+) -> laravel::Result<RegistrationOptions> {
     let relying_party = webauthn::relying_party(&crate::config())?;
+    let selection = *laravel::resolve::<AuthenticatorSelection>().await?;
     let user_handle = user.passkey_user_handle();
     let excluded = user
         .passkeys()
         .await?
         .iter()
-        .filter_map(|passkey| webauthn::decode(&passkey.credential_id))
+        .filter_map(|passkey| webauthn::decode(P::CREDENTIAL_ID.get(passkey)))
         .collect();
 
     let builder = relying_party
@@ -51,15 +56,21 @@ pub async fn generate_registration_options<U: PasskeyUser>(user: &U) -> laravel:
             &user.passkey_display_name(),
         )?
         .attestation(AttestationConveyancePreference::None)
-        .user_verification_policy(UserVerificationPolicy::Required)
+        .user_verification_policy(selection.user_verification)
         .exclude_credentials(Some(excluded))
         .credential_algorithms(vec![COSEAlgorithm::ES256, COSEAlgorithm::RS256])
-        .require_resident_key(true)
-        .authenticator_attachment(None::<AuthenticatorAttachment>);
+        .require_resident_key(selection.resident_key == ResidentKeyRequirement::Required)
+        .authenticator_attachment(selection.authenticator_attachment);
     let (challenge, state) = relying_party.generate_challenge_register(builder)?;
 
+    let mut browser = webauthn::browser_value(&challenge.public_key)?;
+    // webauthn-rs only asks for `required` or `discouraged`.
+    if selection.resident_key == ResidentKeyRequirement::Preferred {
+        browser["authenticatorSelection"]["residentKey"] = json!("preferred");
+    }
+
     Ok(RegistrationOptions {
-        browser: webauthn::browser_value(&challenge.public_key)?,
+        browser,
         state,
         user_handle: encode(user_handle.as_bytes()),
     })
@@ -72,15 +83,15 @@ pub async fn generate_registration_options<U: PasskeyUser>(user: &U) -> laravel:
 ///
 /// Fails with a validation error on `credential` when the credential doesn't check out or is
 /// already registered.
-pub async fn store_passkey<U: PasskeyUser>(
+pub async fn store_passkey<U: PasskeyUser<P>, P: PasskeyModel>(
     user: &U,
     name: &str,
     credential: &RegisterPublicKeyCredential,
     options: &RegistrationOptions,
-) -> laravel::Result<Passkey> {
+) -> laravel::Result<P> {
     let credential_id = encode(&credential.raw_id);
-    if Passkey::query()
-        .filter(Passkey::credential_id.eq(credential_id.clone()))
+    if __query::<P>()
+        .filter(P::CREDENTIAL_ID.eq(credential_id.clone()))
         .exists()
         .await?
     {
@@ -110,14 +121,13 @@ pub async fn store_passkey<U: PasskeyUser>(
         uv_initialized: Some(record.user_verified),
     };
 
-    let passkey = create!(Passkey {
-        user_id: user.auth_id(),
-        name: name.to_owned(),
-        credential_id,
-        credential: stored.to_value()?,
-        last_used_at: None::<laravel::time::Timestamp>,
-    })
-    .await?;
+    let passkey = CreateBuilder::<P>::new()
+        .set(P::USER_ID, user.auth_id())
+        .set(P::NAME, name.to_owned())
+        .set(P::CREDENTIAL_ID, credential_id)
+        .set(P::CREDENTIAL, stored.to_value()?)
+        .set(P::LAST_USED_AT, None::<Timestamp>)
+        .await?;
 
     PasskeyRegistered {
         user: user.clone(),
@@ -135,14 +145,16 @@ pub async fn store_passkey<U: PasskeyUser>(
 /// # Errors
 ///
 /// Fails when the config is invalid or the database does.
-pub async fn generate_verification_options<U: PasskeyUser>(user: Option<&U>) -> laravel::Result<VerificationOptions> {
+pub async fn generate_verification_options<U: PasskeyUser<P>, P: PasskeyModel>(
+    user: Option<&U>,
+) -> laravel::Result<VerificationOptions> {
     let relying_party = webauthn::relying_party(&crate::config())?;
     let credentials = match user {
         Some(user) => user
             .passkeys()
             .await?
             .iter()
-            .filter_map(|passkey| CredentialRecord::from_value(&passkey.credential)?.to_credential())
+            .filter_map(|passkey| CredentialRecord::from_value(P::CREDENTIAL.get(passkey))?.to_credential())
             .collect(),
         None => Vec::new(),
     };
@@ -171,22 +183,25 @@ pub async fn generate_verification_options<U: PasskeyUser>(user: Option<&U>) -> 
 /// Fails with a validation error on `credential` when the passkey isn't registered or isn't the
 /// user's, when the authenticator returns another user handle, or when the assertion doesn't
 /// check out.
-pub async fn verify_passkey<U: PasskeyUser>(
+pub async fn verify_passkey<U: PasskeyUser<P>, P: PasskeyModel>(
     credential: &PublicKeyCredential,
     options: &VerificationOptions,
     user: Option<&U>,
-) -> laravel::Result<(Passkey, U)> {
+) -> laravel::Result<(P, U)> {
     let relying_party = webauthn::relying_party(&crate::config())?;
-    let passkey = Passkey::query()
-        .filter(Passkey::credential_id.eq(encode(&credential.raw_id)))
+    let passkey = __query::<P>()
+        .filter(P::CREDENTIAL_ID.eq(encode(&credential.raw_id)))
         .first()
         .await?
         .ok_or_else(|| invalid(NOT_RECOGNIZED))?;
-    if user.is_some_and(|user| user.auth_id() != passkey.user_id) {
+    let id = *P::META.key.get(&passkey);
+    let user_id = *P::USER_ID.get(&passkey);
+    if user.is_some_and(|user| user.auth_id() != user_id) {
         return Err(invalid(NOT_RECOGNIZED));
     }
 
-    let mut stored = CredentialRecord::from_value(&passkey.credential).ok_or_else(|| invalid(UNABLE_TO_VERIFY))?;
+    let mut stored =
+        CredentialRecord::from_value(P::CREDENTIAL.get(&passkey)).ok_or_else(|| invalid(UNABLE_TO_VERIFY))?;
     // Some platforms mangle binary user handles as UTF-8 text, so the handle never matches again.
     if let Some(handle) = credential.get_user_unique_id()
         && webauthn::decode(&stored.user_handle).as_deref() != Some(handle)
@@ -210,24 +225,24 @@ pub async fn verify_passkey<U: PasskeyUser>(
     stored.backup_status = Some(result.backup_state());
     // Only the row as it was read, so an assertion replayed at the same moment, or a passkey
     // removed since, verifies nothing.
-    let updated = Passkey::query()
-        .filter(Passkey::id.eq(passkey.id))
-        .filter(Passkey::updated_at.eq(passkey.updated_at))
-        .update()
-        .credential(stored.to_value()?)
-        .last_used_at(Some(laravel::now()))
+    let updated = __query::<P>()
+        .filter(P::META.key.eq(id))
+        .filter(P::UPDATED_AT.eq(*P::UPDATED_AT.get(&passkey)))
+        .update_values(
+            Values::new()
+                .set(P::CREDENTIAL.name(), stored.to_value()?)
+                .set(P::LAST_USED_AT.name(), Some(laravel::now())),
+        )
         .await?;
     if updated != 1 {
         return Err(invalid(NOT_RECOGNIZED));
     }
 
-    let owner = laravel::model::__query::<U>()
-        .find(passkey.user_id)
+    let owner = __query::<U>()
+        .find(user_id)
         .await?
         .ok_or_else(|| invalid(NOT_RECOGNIZED))?;
-    let passkey = Passkey::find(passkey.id)
-        .await?
-        .ok_or_else(|| invalid(NOT_RECOGNIZED))?;
+    let passkey = __query::<P>().find(id).await?.ok_or_else(|| invalid(NOT_RECOGNIZED))?;
 
     PasskeyVerified {
         user: owner.clone(),
@@ -244,8 +259,11 @@ pub async fn verify_passkey<U: PasskeyUser>(
 /// # Errors
 ///
 /// Fails when the database does.
-pub async fn delete_passkey<U: PasskeyUser>(user: &U, passkey: Passkey) -> laravel::Result<()> {
-    Passkey::query().filter(Passkey::id.eq(passkey.id)).delete().await?;
+pub async fn delete_passkey<U: PasskeyUser<P>, P: PasskeyModel>(user: &U, passkey: P) -> laravel::Result<()> {
+    __query::<P>()
+        .filter(P::META.key.eq(*P::META.key.get(&passkey)))
+        .delete()
+        .await?;
 
     PasskeyDeleted {
         user: user.clone(),

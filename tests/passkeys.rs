@@ -10,11 +10,15 @@ use ciborium::value::{Integer, Value as Cbor};
 use laravel::auth::{Authenticatable, RememberToken};
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
-use laravel::model::{create, model};
+use laravel::http::{IntoResponse, Json, StatusCode};
+use laravel::model::{Column, Draft, Hooks, create, model};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
-use laravel_passkeys::{Passkey, PasskeyUser, PasskeysConfig, PasskeysServiceProvider};
+use laravel_passkeys::{
+    AuthenticatorAttachment, AuthenticatorSelection, Passkey, PasskeyModel, PasskeyUser, PasskeysConfig,
+    PasskeysServiceProvider, ResidentKeyRequirement, UserVerificationPolicy,
+};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use serde_json::{Value, json};
@@ -40,13 +44,51 @@ pub struct User {
 
 impl PasskeyUser for User {}
 
+/// An app's own passkey model, as `Passkeys::usePasskeyModel()` takes: another table, an extra
+/// column a hook fills, and passkeys found by their credential ID in the URL.
+#[model(table = "team_passkeys", route_key = "credential_id", hooks)]
+pub struct TeamPasskey {
+    pub id: i64,
+    pub user_id: i64,
+    pub team: Option<String>,
+    pub name: String,
+    pub credential_id: String,
+    #[serde(skip)]
+    pub credential: Value,
+    pub last_used_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl Hooks for TeamPasskey {
+    async fn creating(passkey: &mut Draft<Self>) -> laravel::Result<()> {
+        passkey.set(TeamPasskey::team, Some("lab".to_string()));
+        Ok(())
+    }
+}
+
+impl PasskeyModel for TeamPasskey {
+    const USER_ID: Column<Self, i64> = Self::user_id;
+    const NAME: Column<Self, String> = Self::name;
+    const CREDENTIAL_ID: Column<Self, String> = Self::credential_id;
+    const CREDENTIAL: Column<Self, Value> = Self::credential;
+    const LAST_USED_AT: Column<Self, Option<Timestamp>> = Self::last_used_at;
+    const CREATED_AT: Column<Self, Timestamp> = Self::created_at;
+    const UPDATED_AT: Column<Self, Timestamp> = Self::updated_at;
+}
+
+impl PasskeyUser<TeamPasskey> for User {}
+
 laravel::db::migrations!(fn migrations = "tests/migrations");
 
 fn configure() -> ApplicationBuilder {
     configure_with(PasskeysServiceProvider::<User>::new())
 }
 
-fn configure_with(provider: PasskeysServiceProvider<User>) -> ApplicationBuilder {
+fn configure_with<P: PasskeyModel>(provider: PasskeysServiceProvider<User, P>) -> ApplicationBuilder
+where
+    User: PasskeyUser<P>,
+{
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
@@ -92,6 +134,9 @@ struct Authenticator {
     id: Vec<u8>,
     aaguid: [u8; 16],
     cross_origin: bool,
+    /// Whether it verifies the user at registration, with a biometric or PIN, or only tests their
+    /// presence.
+    verifies: bool,
 }
 
 impl Authenticator {
@@ -101,6 +146,7 @@ impl Authenticator {
             id: vec![seed; 16],
             aaguid: [0; 16],
             cross_origin: false,
+            verifies: true,
         }
     }
 
@@ -146,7 +192,7 @@ impl Authenticator {
             (Cbor::Text("attStmt".into()), Cbor::Map(Vec::new())),
             (
                 Cbor::Text("authData".into()),
-                Cbor::Bytes(Self::auth_data(0x45, 0, &attested)),
+                Cbor::Bytes(Self::auth_data(if self.verifies { 0x45 } else { 0x41 }, 0, &attested)),
             ),
         ]);
         let mut attestation = Vec::new();
@@ -191,6 +237,20 @@ impl Authenticator {
 
 /// Registers `authenticator` for `user` and returns the user handle the server gave it.
 async fn register(app: &Application, user: &User, authenticator: &Authenticator, name: &str) -> Vec<u8> {
+    let (stored, options) = try_register(app, user, authenticator, name).await;
+    stored.assert_status(200);
+
+    URL_SAFE_NO_PAD.decode(options["user"]["id"].as_str().unwrap()).unwrap()
+}
+
+/// Asks for registration options, answers them with `authenticator`, and returns the response to
+/// the answer with the options.
+async fn try_register(
+    app: &Application,
+    user: &User,
+    authenticator: &Authenticator,
+    name: &str,
+) -> (TestResponse, Value) {
     let options = app
         .get("/user/passkeys/options")
         .header("accept", "application/json")
@@ -198,18 +258,16 @@ async fn register(app: &Application, user: &User, authenticator: &Authenticator,
         .with_session(confirmed())
         .await;
     options.assert_status(200);
-    let options = options_of(&options);
-    app.post("/user/passkeys")
+    let (browser, options) = options_of(&options);
+    let stored = app
+        .post("/user/passkeys")
         .header("accept", "application/json")
-        .json(json!({ "name": name, "credential": authenticator.register(&options.0) }))
+        .json(json!({ "name": name, "credential": authenticator.register(&browser) }))
         .acting_as(user)
-        .with_cookies_from(options.1)
-        .await
-        .assert_status(200);
+        .with_cookies_from(options)
+        .await;
 
-    URL_SAFE_NO_PAD
-        .decode(options.0["user"]["id"].as_str().unwrap())
-        .unwrap()
+    (stored, browser)
 }
 
 fn options_of(response: &TestResponse) -> (Value, &TestResponse) {
@@ -691,4 +749,152 @@ async fn a_login_only_redirects_to_a_page_on_this_site(app: Application) {
         login.assert_status(200);
         assert_eq!(login.json()["redirect"], expected, "{intended}");
     }
+}
+
+fn create_app_with_responses() -> Application {
+    configure_with(
+        PasskeysServiceProvider::<User>::new()
+            .login_response_using(|_, user, passkey| {
+                Ok(Json(json!({ "welcome": user.email, "passkey": passkey.name })).into_response())
+            })
+            .confirmation_response_using(|_, _, passkey| {
+                Ok(Json(json!({ "confirmed_with": passkey.name })).into_response())
+            })
+            .registration_response_using(|_, _, passkey| {
+                Ok((StatusCode::CREATED, Json(json!({ "registered": passkey.name }))).into_response())
+            })
+            .deleted_response_using(|_, _, passkey| Ok(Json(json!({ "deleted": passkey.name })).into_response())),
+    )
+    .create()
+}
+
+#[laravel::test(app = create_app_with_responses)]
+async fn response_closures_replace_each_response_as_php_response_contracts(app: Application) {
+    let taylor = user("taylor@example.com").await;
+    let phone = Authenticator::new(7);
+
+    let (stored, options) = try_register(&app, &taylor, &phone, "iPhone").await;
+    stored.assert_status(201);
+    assert_eq!(stored.json(), json!({ "registered": "iPhone" }));
+    let handle = URL_SAFE_NO_PAD.decode(options["user"]["id"].as_str().unwrap()).unwrap();
+
+    let login = log_in(&app, &phone, &handle, 1).await;
+    login.assert_status(200).assert_authenticated_as(&taylor);
+    assert_eq!(
+        login.json(),
+        json!({ "welcome": "taylor@example.com", "passkey": "iPhone" })
+    );
+
+    let confirm = app
+        .get("/passkeys/confirm/options")
+        .header("accept", "application/json")
+        .acting_as(&taylor)
+        .await;
+    let confirmation = app
+        .post("/passkeys/confirm")
+        .header("accept", "application/json")
+        .json(json!({ "credential": phone.login(&confirm.json()["options"], &handle, 2, ORIGIN) }))
+        .acting_as(&taylor)
+        .with_cookies_from(&confirm)
+        .await;
+    confirmation.assert_status(200);
+    assert_eq!(confirmation.json(), json!({ "confirmed_with": "iPhone" }));
+    // The confirmation still counts with another response.
+    app.get("/user/passkeys/options")
+        .header("accept", "application/json")
+        .acting_as(&taylor)
+        .with_cookies_from(&confirmation)
+        .await
+        .assert_status(200);
+
+    let id = Passkey::query().first().await.unwrap().unwrap().id;
+    let deleted = app
+        .delete(format!("/user/passkeys/{id}"))
+        .header("accept", "application/json")
+        .acting_as(&taylor)
+        .with_session(confirmed())
+        .await;
+    deleted.assert_status(200);
+    assert_eq!(deleted.json(), json!({ "deleted": "iPhone" }));
+    assert!(!Passkey::query().exists().await.unwrap());
+}
+
+fn create_team_app() -> Application {
+    configure_with(PasskeysServiceProvider::<User, TeamPasskey>::new()).create()
+}
+
+#[laravel::test(app = create_team_app)]
+async fn a_custom_passkey_model_stores_logs_in_lists_and_deletes_passkeys(app: Application) {
+    let taylor = user("taylor@example.com").await;
+    let phone = Authenticator::new(7);
+    let handle = register(&app, &taylor, &phone, "iPhone").await;
+
+    // The passkey is a `TeamPasskey`: in its table, with the column its hook fills.
+    assert!(!Passkey::query().exists().await.unwrap());
+    let stored = TeamPasskey::query().first().await.unwrap().unwrap();
+    assert_eq!(stored.user_id, taylor.id);
+    assert_eq!(stored.team.as_deref(), Some("lab"));
+    assert_eq!(stored.credential["userHandle"], URL_SAFE_NO_PAD.encode(PHP_USER_HANDLE));
+
+    log_in(&app, &phone, &handle, 1)
+        .await
+        .assert_status(200)
+        .assert_authenticated_as(&taylor);
+    let used = TeamPasskey::query().first().await.unwrap().unwrap();
+    assert_eq!(used.credential["counter"], 1);
+    assert!(used.last_used_at.is_some());
+
+    let list = app.get("/user/passkeys").acting_as(&taylor).await.json();
+    assert_eq!(list[0]["id"], stored.id);
+    assert_eq!(list[0]["name"], "iPhone");
+
+    // `DELETE /user/passkeys/{passkey}` finds it by the model's route key, the credential ID.
+    let delete = |path: String| {
+        app.delete(path)
+            .header("accept", "application/json")
+            .acting_as(&taylor)
+            .with_session(confirmed())
+    };
+    delete(format!("/user/passkeys/{}", stored.id)).await.assert_status(404);
+    delete(format!("/user/passkeys/{}", stored.credential_id))
+        .await
+        .assert_status(200);
+    assert!(!TeamPasskey::query().exists().await.unwrap());
+}
+
+#[laravel::test]
+async fn authenticator_selection_sets_what_a_registration_asks_for() {
+    let mut key = Authenticator::new(7);
+    key.verifies = false;
+
+    // PHP's default requires user verification, so a key that only tests presence is refused.
+    let app = create_app();
+    let taylor = app.scope(async || user("taylor@example.com").await).await;
+    let (refused, options) = try_register(&app, &taylor, &key, "YubiKey").await;
+    assert_eq!(
+        options["authenticatorSelection"],
+        json!({ "residentKey": "required", "requireResidentKey": true, "userVerification": "required" })
+    );
+    refused.assert_status(422);
+
+    let app = configure_with(
+        PasskeysServiceProvider::<User>::new().authenticator_selection(AuthenticatorSelection {
+            authenticator_attachment: Some(AuthenticatorAttachment::CrossPlatform),
+            resident_key: ResidentKeyRequirement::Preferred,
+            user_verification: UserVerificationPolicy::Preferred,
+        }),
+    )
+    .create();
+    let taylor = app.scope(async || user("taylor@example.com").await).await;
+    let (stored, options) = try_register(&app, &taylor, &key, "YubiKey").await;
+    assert_eq!(
+        options["authenticatorSelection"],
+        json!({
+            "authenticatorAttachment": "cross-platform",
+            "residentKey": "preferred",
+            "requireResidentKey": false,
+            "userVerification": "preferred",
+        })
+    );
+    stored.assert_status(200);
 }

@@ -28,6 +28,12 @@
 //!     providers.add(PasskeysServiceProvider::<User>::new());
 //! });
 //! ```
+//!
+//! The provider takes PHP's customizations: [`authorize_login_using`](PasskeysServiceProvider::authorize_login_using),
+//! a response for each of login, confirmation, registration and deletion, as PHP's response
+//! contracts ([`login_response_using`](PasskeysServiceProvider::login_response_using) and the
+//! others), the [`AuthenticatorSelection`] a registration asks for, and your own
+//! [`PasskeyModel`] as its second type parameter, as `Passkeys::usePasskeyModel()`.
 
 pub mod actions;
 mod events;
@@ -49,14 +55,15 @@ use laravel::config::{Config, Env, Section};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 use laravel::http::middleware::Throttle;
-use laravel::http::{MiddlewareGroup, Request};
+use laravel::http::{MiddlewareGroup, Request, Response};
 use url::Url;
+pub use webauthn_rs_core::proto::{AuthenticatorAttachment, ResidentKeyRequirement, UserVerificationPolicy};
 
 pub use crate::events::{PasskeyDeleted, PasskeyRegistered, PasskeyVerified};
 pub use crate::middleware::RequirePassword;
-pub use crate::model::{Aaguids, Passkey, PasskeyView};
+pub use crate::model::{Aaguids, Passkey, PasskeyModel, PasskeyView};
 pub use crate::user::PasskeyUser;
-pub use crate::webauthn::{RegistrationOptions, VerificationOptions};
+pub use crate::webauthn::{AuthenticatorSelection, RegistrationOptions, VerificationOptions};
 
 /// The settings of `config/passkeys.php`, with the same defaults.
 #[derive(Clone, Debug, PartialEq, Eq, Section)]
@@ -172,11 +179,32 @@ pub(crate) fn config() -> PasskeysConfig {
     laravel::config().section::<PasskeysConfig>().clone()
 }
 
-type AuthorizeLoginFn<U> = dyn Fn(&Request, &U, &Passkey) -> laravel::Result<bool> + Send + Sync;
+type AuthorizeLoginFn<U, P> = dyn Fn(&Request, &U, &P) -> laravel::Result<bool> + Send + Sync;
+type RespondFn<U, P> = dyn Fn(&Request, &U, &P) -> laravel::Result<Response> + Send + Sync;
 
-pub(crate) struct AuthorizeLogin<U>(Option<Arc<AuthorizeLoginFn<U>>>);
+/// The provider's closures, as the handlers resolve them.
+pub(crate) struct Customizations<U, P> {
+    pub(crate) authorize_login: Option<Arc<AuthorizeLoginFn<U, P>>>,
+    pub(crate) login_response: Option<Arc<RespondFn<U, P>>>,
+    pub(crate) confirmation_response: Option<Arc<RespondFn<U, P>>>,
+    pub(crate) registration_response: Option<Arc<RespondFn<U, P>>>,
+    pub(crate) deleted_response: Option<Arc<RespondFn<U, P>>>,
+}
 
-/// Registers the `passkeys` table, the routes and the config for the user model `U`.
+impl<U, P> Clone for Customizations<U, P> {
+    fn clone(&self) -> Self {
+        Self {
+            authorize_login: self.authorize_login.clone(),
+            login_response: self.login_response.clone(),
+            confirmation_response: self.confirmation_response.clone(),
+            registration_response: self.registration_response.clone(),
+            deleted_response: self.deleted_response.clone(),
+        }
+    }
+}
+
+/// Registers the `passkeys` table, the routes and the config for the user model `U`, whose
+/// passkeys are stored as `P`: [`Passkey`] unless you [use your own model](PasskeyModel).
 ///
 /// | Method | Path | Middleware |
 /// | --- | --- | --- |
@@ -188,38 +216,52 @@ pub(crate) struct AuthorizeLogin<U>(Option<Arc<AuthorizeLoginFn<U>>>);
 /// | `GET` | `/user/passkeys/options` | auth, password confirmation, throttle |
 /// | `POST` | `/user/passkeys` | auth, password confirmation, throttle |
 /// | `DELETE` | `/user/passkeys/{passkey}` | auth, password confirmation |
-pub struct PasskeysServiceProvider<U> {
+pub struct PasskeysServiceProvider<U, P = Passkey> {
     management_middleware: MiddlewareGroup,
     routes: bool,
     migrations: bool,
-    authorize_login: Option<Arc<AuthorizeLoginFn<U>>>,
-    user: PhantomData<fn() -> U>,
+    authenticator_selection: AuthenticatorSelection,
+    customizations: Customizations<U, P>,
+    user: PhantomData<fn() -> (U, P)>,
 }
 
-impl<U> std::fmt::Debug for PasskeysServiceProvider<U> {
+impl<U, P> std::fmt::Debug for PasskeysServiceProvider<U, P> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let customizations = &self.customizations;
         formatter
             .debug_struct("PasskeysServiceProvider")
             .field("routes", &self.routes)
             .field("migrations", &self.migrations)
-            .field("authorize_login", &self.authorize_login.is_some())
+            .field("authenticator_selection", &self.authenticator_selection)
+            .field("authorize_login", &customizations.authorize_login.is_some())
+            .field("login_response", &customizations.login_response.is_some())
+            .field("confirmation_response", &customizations.confirmation_response.is_some())
+            .field("registration_response", &customizations.registration_response.is_some())
+            .field("deleted_response", &customizations.deleted_response.is_some())
             .finish_non_exhaustive()
     }
 }
 
-impl<U> Default for PasskeysServiceProvider<U> {
+impl<U, P> Default for PasskeysServiceProvider<U, P> {
     fn default() -> Self {
         Self {
             management_middleware: MiddlewareGroup::new().with(RequirePassword),
             routes: true,
             migrations: true,
-            authorize_login: None,
+            authenticator_selection: AuthenticatorSelection::default(),
+            customizations: Customizations {
+                authorize_login: None,
+                login_response: None,
+                confirmation_response: None,
+                registration_response: None,
+                deleted_response: None,
+            },
             user: PhantomData,
         }
     }
 }
 
-impl<U> PasskeysServiceProvider<U> {
+impl<U, P> PasskeysServiceProvider<U, P> {
     /// The provider, with every route and the migration.
     #[must_use]
     pub fn new() -> Self {
@@ -255,22 +297,78 @@ impl<U> PasskeysServiceProvider<U> {
     #[must_use]
     pub fn authorize_login_using(
         mut self,
-        authorize: impl Fn(&Request, &U, &Passkey) -> laravel::Result<bool> + Send + Sync + 'static,
+        authorize: impl Fn(&Request, &U, &P) -> laravel::Result<bool> + Send + Sync + 'static,
     ) -> Self {
-        self.authorize_login = Some(Arc::new(authorize));
+        self.customizations.authorize_login = Some(Arc::new(authorize));
+        self
+    }
+
+    /// Replaces the response to a passkey login, as binding `PasskeyLoginResponse`. The user is
+    /// logged in by then. The default is `{"redirect": ...}` for JSON and a redirect otherwise, to
+    /// the page the user was on their way to or `PASSKEYS_REDIRECT`.
+    #[must_use]
+    pub fn login_response_using(
+        mut self,
+        respond: impl Fn(&Request, &U, &P) -> laravel::Result<Response> + Send + Sync + 'static,
+    ) -> Self {
+        self.customizations.login_response = Some(Arc::new(respond));
+        self
+    }
+
+    /// Replaces the response to a passkey confirmation, as binding `PasskeyConfirmationResponse`.
+    /// The confirmation is in the session by then. The default goes to the intended page, or `/`.
+    #[must_use]
+    pub fn confirmation_response_using(
+        mut self,
+        respond: impl Fn(&Request, &U, &P) -> laravel::Result<Response> + Send + Sync + 'static,
+    ) -> Self {
+        self.customizations.confirmation_response = Some(Arc::new(respond));
+        self
+    }
+
+    /// Replaces the response to a new passkey, as binding `PasskeyRegistrationResponse`, with the
+    /// stored passkey. The default is `{"status": "passkey-registered", "id": ..., "name": ...}`
+    /// for JSON and a redirect back otherwise.
+    #[must_use]
+    pub fn registration_response_using(
+        mut self,
+        respond: impl Fn(&Request, &U, &P) -> laravel::Result<Response> + Send + Sync + 'static,
+    ) -> Self {
+        self.customizations.registration_response = Some(Arc::new(respond));
+        self
+    }
+
+    /// Replaces the response to a deleted passkey, as binding `PasskeyDeletedResponse`, with the
+    /// passkey as it was. The default is `{"status": "passkey-deleted"}` for JSON and a redirect
+    /// back otherwise.
+    #[must_use]
+    pub fn deleted_response_using(
+        mut self,
+        respond: impl Fn(&Request, &U, &P) -> laravel::Result<Response> + Send + Sync + 'static,
+    ) -> Self {
+        self.customizations.deleted_response = Some(Arc::new(respond));
+        self
+    }
+
+    /// The authenticators a registration asks for, as overriding
+    /// `GenerateRegistrationOptions::authenticatorSelection()`. The default is PHP's.
+    #[must_use]
+    pub fn authenticator_selection(mut self, selection: AuthenticatorSelection) -> Self {
+        self.authenticator_selection = selection;
         self
     }
 }
 
 laravel::db::migrations!(fn migrations = "database/migrations");
 
-impl<U: PasskeyUser> ServiceProvider for PasskeysServiceProvider<U> {
+impl<U: PasskeyUser<P>, P: PasskeyModel> ServiceProvider for PasskeysServiceProvider<U, P> {
     fn config(&self, config: &mut Config, env: &Env) {
         config.discover(env!("CARGO_CRATE_NAME"), env);
     }
 
     fn register(&self, app: &mut Registrar) {
-        app.instance(AuthorizeLogin(self.authorize_login.clone()));
+        app.instance(self.customizations.clone());
+        app.instance(self.authenticator_selection);
 
         if self.migrations {
             app.migrations().add(migrations());
@@ -289,32 +387,32 @@ impl<U: PasskeyUser> ServiceProvider for PasskeysServiceProvider<U> {
         let management = self.management_middleware.clone();
         app.routing().web(move |route| {
             route
-                .get("/passkeys/login/options", http::login_options::<U>)
+                .get("/passkeys/login/options", http::login_options::<U, P>)
                 .middleware(RedirectIfAuthenticated)
                 .middleware(throttle.clone());
             route
-                .post("/passkeys/login", http::login::<U>)
+                .post("/passkeys/login", http::login::<U, P>)
                 .middleware(RedirectIfAuthenticated)
                 .middleware(throttle.clone());
 
             route.middleware(Authenticate).group(|route| {
                 route
-                    .get("/passkeys/confirm/options", http::confirm_options::<U>)
+                    .get("/passkeys/confirm/options", http::confirm_options::<U, P>)
                     .middleware(throttle.clone());
                 route
-                    .post("/passkeys/confirm", http::confirm::<U>)
+                    .post("/passkeys/confirm", http::confirm::<U, P>)
                     .middleware(throttle.clone());
-                route.get("/user/passkeys", http::index::<U>);
+                route.get("/user/passkeys", http::index::<U, P>);
                 route
-                    .get("/user/passkeys/options", http::registration_options::<U>)
+                    .get("/user/passkeys/options", http::registration_options::<U, P>)
                     .middleware(management.clone())
                     .middleware(throttle.clone());
                 route
-                    .post("/user/passkeys", http::store::<U>)
+                    .post("/user/passkeys", http::store::<U, P>)
                     .middleware(management.clone())
                     .middleware(throttle.clone());
                 route
-                    .delete("/user/passkeys/{passkey}", http::destroy::<U>)
+                    .delete("/user/passkeys/{passkey}", http::destroy::<U, P>)
                     .middleware(management.clone());
             });
         });
