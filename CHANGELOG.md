@@ -2,7 +2,7 @@
 
 ## [0.4.0] - 2026-12-07
 
-Ports the last three customizations of `laravel/passkeys` 0.3. An app that uses none of them behaves as before.
+Ports three customizations of `laravel/passkeys` 0.3 that 0.3.0 left out: custom responses, a custom passkey model and authenticator selection. An app that uses none of them behaves as before.
 
 **Added**
 - Response closures, as PHP's response contracts: `login_response_using()`, `confirmation_response_using()`, `registration_response_using()` and `deleted_response_using()` on the provider. Each gets the request, the user and the passkey.

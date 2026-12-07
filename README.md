@@ -133,7 +133,7 @@ PasskeysServiceProvider::<User>::new()
 
 ### Responses
 
-Replace the response after a login, confirmation, registration or deletion, as binding `PasskeyLoginResponse`, `PasskeyConfirmationResponse`, `PasskeyRegistrationResponse` or `PasskeyDeletedResponse`. Each closure gets the request, the user and the passkey, after the work is done:
+Replace the response after a login, confirmation, registration or deletion, as binding `PasskeyLoginResponse`, `PasskeyConfirmationResponse`, `PasskeyRegistrationResponse` or `PasskeyDeletedResponse`. Each closure gets the request, the user and the passkey, and runs once the user is logged in, the confirmation saved, or the passkey stored or deleted:
 
 ```rust,no_run
 # use laravel::auth::{Authenticatable, RememberToken};
@@ -194,11 +194,11 @@ PasskeysServiceProvider::<User>::new().authenticator_selection(AuthenticatorSele
 });
 ```
 
-`resident_key` and `user_verification` take `Required`, `Preferred` or `Discouraged`. A passkey that isn't discoverable can confirm a signed-in user but may not log in without a username. Logins and confirmations always require user verification, as in PHP.
+`resident_key` takes `Required`, `Preferred` or `Discouraged`. `user_verification` takes `Required`, `Preferred` or `Discouraged_DO_NOT_USE`, as webauthn-rs names it. A passkey that isn't discoverable can confirm a signed-in user but may not log in without a username. Logins and confirmations always require user verification, as in PHP.
 
 ### Passkey model
 
-Store passkeys as your own model, as `Passkeys::usePasskeyModel()`: for hooks, extra columns, another table or connection, or another route key. The model needs the `passkeys` columns, named in `PasskeyModel`, and goes in `PasskeyUser` and the provider:
+Store passkeys in your own model, as `Passkeys::usePasskeyModel()` does, to add columns, a `creating` hook, another table or connection, or another route key. The model needs the `passkeys` columns, named in `PasskeyModel`, and goes in `PasskeyUser` and the provider:
 
 ```rust,no_run
 # use laravel::auth::{Authenticatable, RememberToken};
