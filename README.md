@@ -3,6 +3,8 @@
 [![crates.io](https://img.shields.io/crates/v/laravel-passkeys-rust.svg?style=flat-square)](https://crates.io/crates/laravel-passkeys-rust)
 [![docs.rs](https://img.shields.io/docsrs/laravel-passkeys-rust?style=flat-square)](https://docs.rs/laravel-passkeys-rust)
 
+> **No longer maintained.** Use [laravel-passkey](https://github.com/rivervo/laravel-passkey) by rivervo, which ports the same package. One bug stays open here: the same passkey answer, sent twice at the same moment, can log in twice. Published versions stay on crates.io.
+
 Laravel Passkeys for Rust is a port of [Laravel Passkeys](https://github.com/laravel/passkeys-server) (`laravel/passkeys` 0.3) to [Laravel for Rust](https://laravel.com/rust). Users register passkeys on their account, log in with them, and confirm sensitive actions with them. It uses the same `passkeys` table, routes, JSON, events and messages as the PHP package, so the official [`@laravel/passkeys`](https://www.npmjs.com/package/@laravel/passkeys) client works unchanged, and a PHP app and a Rust app on the same database read each other's passkeys.
 
 Read more on [its project page](https://mischa.sigtermans.me/project/laravel-passkeys-rust).
